@@ -56,9 +56,37 @@ pub struct Process {
     pub heap_bottom: usize,
     /// 当前程序 break 位置（堆顶）
     pub program_brk: usize,
+    /// 当前 stride 值，用于 stride 调度；进程初始 stride 为 0
+    pub stride: usize,
+    /// 进程优先级（stride 调度要求 >= 2），进程初始优先级为 16
+    pub priority: usize,
+    /// stride 的累加步长，满足 `pass = BIG_STRIDE / priority`
+    pub pass: usize,
 }
 
 impl Process {
+    /// stride 调度算法中的大常数。
+    pub const BIG_STRIDE: usize = 1 << 20;
+
+    /// 进程默认优先级。
+    pub const DEFAULT_PRIORITY: usize = 16;
+
+    /// 返回新进程的初始调度参数 `(stride, priority, pass)`。
+    #[inline]
+    pub const fn default_sched() -> (usize, usize, usize) {
+        let priority = Self::DEFAULT_PRIORITY;
+        (0, priority, Self::BIG_STRIDE / priority)
+    }
+
+    /// 设置进程优先级，并同步更新 stride 的累加步长 pass。
+    ///
+    /// 调用者需保证 `priority >= 2`（由 set_priority 系统调用检查）。
+    #[inline]
+    pub fn set_priority(&mut self, priority: usize) {
+        self.priority = priority;
+        // 优先级可以非常大，除法结果可能为 0；至少保留 1 避免该进程独占 CPU。
+        self.pass = (Self::BIG_STRIDE / priority).max(1);
+    }
     /// exec：用新程序替换当前进程（保留 PID 和 fd_table）
     pub fn exec(&mut self, elf: ElfFile) {
         let proc = Process::from_elf(elf).unwrap();
@@ -93,6 +121,8 @@ impl Process {
                 new_fd_table.push(None);
             }
         }
+        // 新进程使用默认的 stride 调度参数
+        let (stride, priority, pass) = Self::default_sched();
         Some(Self {
             pid,
             context: foreign_ctx,
@@ -100,6 +130,9 @@ impl Process {
             fd_table: new_fd_table,
             heap_bottom: self.heap_bottom,
             program_brk: self.program_brk,
+            stride,
+            priority,
+            pass,
         })
     }
 
@@ -181,6 +214,8 @@ impl Process {
         let mut context = LocalContext::user(entry);
         let satp = (8 << 60) | address_space.root_ppn().val();
         *context.sp_mut() = 1 << 38;
+        // 新进程使用默认的 stride 调度参数
+        let (stride, priority, pass) = Self::default_sched();
         Some(Self {
             pid: ProcId::new(),
             context: ForeignContext { context, satp },
@@ -193,6 +228,9 @@ impl Process {
             ],
             heap_bottom,
             program_brk: heap_bottom,
+            stride,
+            priority,
+            pass,
         })
     }
 

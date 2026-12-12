@@ -48,6 +48,8 @@
 
 /// 文件系统模块：easy-fs 封装 + 统一 Fd 枚举
 mod fs;
+/// 死锁检测模块：银行家算法（安全性检查）与资源分配/需求矩阵
+mod deadlock;
 /// 进程与线程模块：Process（资源容器）和 Thread（执行单元）
 mod process;
 /// 处理器模块：PROCESSOR 全局管理器（PThreadManager）
@@ -729,16 +731,29 @@ mod impls {
                 current_proc.semaphore_list.push(Some(Arc::new(Semaphore::new(res_count))));
                 current_proc.semaphore_list.len() - 1
             };
+            // 死锁检测：登记该类资源的初始可用数量
+            current_proc.semaphore_detector.set_resource(id, res_count);
             id as isize
         }
 
         /// V 操作：释放信号量，唤醒等待线程
         fn semaphore_up(&self, _caller: Caller, sem_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
-            let sem = Arc::clone(current_proc.semaphore_list[sem_id].as_ref().unwrap());
-            if let Some(tid) = sem.up() {
-                unsafe { (*processor).re_enque(tid); }
+            let sem = {
+                let Some(Some(sem)) = current_proc.semaphore_list.get(sem_id) else {
+                    return -1;
+                };
+                Arc::clone(sem)
+            };
+            let waking_tid = sem.up();
+            // 死锁检测记账：当前线程释放一个资源
+            current_proc.semaphore_detector.release(tid, sem_id);
+            if let Some(waking_tid) = waking_tid {
+                // 资源直接转交给被唤醒的线程，不会回到 Available
+                current_proc.semaphore_detector.transfer(waking_tid, sem_id);
+                unsafe { (*processor).re_enque(waking_tid); }
             }
             0
         }
@@ -746,11 +761,29 @@ mod impls {
         /// P 操作：获取信号量，不可用则阻塞
         fn semaphore_down(&self, _caller: Caller, sem_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
-            let current = unsafe { (*processor).current().unwrap() };
-            let tid = current.tid;
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
-            let sem = Arc::clone(current_proc.semaphore_list[sem_id].as_ref().unwrap());
-            if !sem.down(tid) { -1 } else { 0 }
+            let sem = {
+                let Some(Some(sem)) = current_proc.semaphore_list.get(sem_id) else {
+                    return -1;
+                };
+                Arc::clone(sem)
+            };
+            // 死锁检测：开启时先判断本次请求是否会让系统进入不安全状态。
+            // 注意这里只做只读的安全性检查，真正的记账在 down 返回后进行。
+            if current_proc.deadlock_detect
+                && current_proc.semaphore_detector.request_would_deadlock(tid, sem_id, 1)
+            {
+                return -0xDEAD;
+            }
+            let got = sem.down(tid);
+            if got {
+                current_proc.semaphore_detector.record_grant(tid, sem_id);
+                0
+            } else {
+                current_proc.semaphore_detector.record_need(tid, sem_id);
+                -1
+            }
         }
 
         /// 创建互斥锁（blocking=true 为阻塞锁）
@@ -759,24 +792,37 @@ mod impls {
                 Some(Arc::new(MutexBlocking::new()))
             } else { None };
             let current_proc = PROCESSOR.get_mut().get_current_proc().unwrap();
-            if let Some(id) = current_proc.mutex_list.iter().enumerate()
+            let id = if let Some(id) = current_proc.mutex_list.iter().enumerate()
                 .find(|(_, item)| item.is_none()).map(|(id, _)| id)
             {
                 current_proc.mutex_list[id] = new_mutex;
-                id as isize
+                id
             } else {
                 current_proc.mutex_list.push(new_mutex);
-                current_proc.mutex_list.len() as isize - 1
-            }
+                current_proc.mutex_list.len() - 1
+            };
+            // 死锁检测：一把阻塞互斥锁对应一个容量为 1 的资源
+            current_proc.mutex_detector.set_resource(id, 1);
+            id as isize
         }
 
         /// 解锁，唤醒等待线程
         fn mutex_unlock(&self, _caller: Caller, mutex_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
-            let mutex = Arc::clone(current_proc.mutex_list[mutex_id].as_ref().unwrap());
-            if let Some(tid) = mutex.unlock() {
-                unsafe { (*processor).re_enque(tid); }
+            let mutex = {
+                let Some(Some(mutex)) = current_proc.mutex_list.get(mutex_id) else {
+                    return -1;
+                };
+                Arc::clone(mutex)
+            };
+            let waking_tid = mutex.unlock();
+            // 死锁检测记账：当前线程释放锁；若有等待者则把锁转交给它
+            current_proc.mutex_detector.release(tid, mutex_id);
+            if let Some(waking_tid) = waking_tid {
+                current_proc.mutex_detector.transfer(waking_tid, mutex_id);
+                unsafe { (*processor).re_enque(waking_tid); }
             }
             0
         }
@@ -784,11 +830,28 @@ mod impls {
         /// 加锁，已被占用则阻塞
         fn mutex_lock(&self, _caller: Caller, mutex_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
-            let current = unsafe { (*processor).current().unwrap() };
-            let tid = current.tid;
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
-            let mutex = Arc::clone(current_proc.mutex_list[mutex_id].as_ref().unwrap());
-            if !mutex.lock(tid) { -1 } else { 0 }
+            let mutex = {
+                let Some(Some(mutex)) = current_proc.mutex_list.get(mutex_id) else {
+                    return -1;
+                };
+                Arc::clone(mutex)
+            };
+            // 死锁检测：开启时先判断加锁后是否安全（例如同一线程重复加锁）
+            if current_proc.deadlock_detect
+                && current_proc.mutex_detector.request_would_deadlock(tid, mutex_id, 1)
+            {
+                return -0xDEAD;
+            }
+            let locked = mutex.lock(tid);
+            if locked {
+                current_proc.mutex_detector.record_grant(tid, mutex_id);
+                0
+            } else {
+                current_proc.mutex_detector.record_need(tid, mutex_id);
+                -1
+            }
         }
 
         /// 创建条件变量
@@ -832,10 +895,24 @@ mod impls {
             if !flag { -1 } else { 0 }
         }
 
-        /// 死锁检测（TODO 练习题）
+        /// 死锁检测开关（练习）
+        ///
+        /// `is_enable` 只能取 0 或 1；其他值视为非法参数返回 -1。
+        /// 开启后，`mutex_lock` / `semaphore_down` 在检测到死锁风险时
+        /// 拒绝请求并返回 `-0xDEAD`。
         fn enable_deadlock_detect(&self, _caller: Caller, is_enable: i32) -> isize {
-            tg_console::log::info!("enable_deadlock_detect: is_enable = {is_enable}, not implemented");
-            -1
+            let current_proc = PROCESSOR.get_mut().get_current_proc().unwrap();
+            match is_enable {
+                0 => {
+                    current_proc.deadlock_detect = false;
+                    0
+                }
+                1 => {
+                    current_proc.deadlock_detect = true;
+                    0
+                }
+                _ => -1,
+            }
         }
     }
 }

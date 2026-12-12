@@ -122,8 +122,13 @@ unsafe extern "C" fn _start() -> ! {
     )
 }
 
-/// 物理内存容量 = 48 MiB
-const MEMORY: usize = 48 << 20;
+/// 内核管理的物理内存容量。
+///
+/// QEMU virt 平台默认提供 128 MiB RAM（0x8000_0000..0x8800_0000），
+/// 内核代码从 0x8020_0000 开始，因此这里设置为 120 MiB：
+/// 既能为进程地址空间和内核堆留出充足空间，又不会越过 RAM 上界
+/// （0x8020_0000 + 120 MiB = 0x87A0_0000）。
+const MEMORY: usize = 120 << 20;
 
 /// 异界传送门所在虚页（虚拟地址空间最高页）
 ///
@@ -257,14 +262,21 @@ extern "C" fn rust_main() -> ! {
                     let id: Id = ctx.a(7).into();
                     let args = [ctx.a(0), ctx.a(1), ctx.a(2), ctx.a(3), ctx.a(4), ctx.a(5)];
                     // 分发并处理系统调用
-                    match tg_syscall::handle(Caller { entity: 0, flow: 0 }, id, args) {
+                    // caller.entity 记录发起系统调用的进程号，供 mmap/munmap 等按 PID 查找进程
+                    let caller = Caller {
+                        entity: task.pid.get_usize(),
+                        flow: 0,
+                    };
+                    match tg_syscall::handle(caller, id, args) {
                         Ret::Done(ret) => match id {
                             // exit 系统调用：标记当前进程为已退出
                             Id::EXIT => unsafe { (*processor).make_current_exited(ret) },
                             _ => {
-                                // 其他系统调用：将返回值写入 a0 寄存器，暂停当前进程
-                                let ctx = &mut task.context.context;
-                                *ctx.a_mut(0) = ret as _;
+                                // 其他系统调用：将返回值写入 a0 寄存器，暂停当前进程。
+                                // fork/spawn 等调用可能向进程表中插入新进程并改变内部布局，
+                                // 因此这里重新获取当前进程，避免使用可能失效的引用。
+                                let current = PROCESSOR.get_mut().current().unwrap();
+                                *current.context.context.a_mut(0) = ret as _;
                                 unsafe { (*processor).make_current_suspend() };
                             }
                         },
@@ -367,7 +379,7 @@ mod impls {
     use crate::{
         build_flags, process::Process as ProcStruct, processor::ProcManager, Sv39, APPS, PROCESSOR,
     };
-    use alloc::alloc::alloc_zeroed;
+    use alloc::{alloc::alloc_zeroed, string::String};
     use core::{alloc::Layout, ptr::NonNull};
     use tg_console::log;
     use tg_kernel_vm::{
@@ -476,6 +488,22 @@ mod impls {
     /// 系统调用上下文，实现 IO、Process、Scheduling、Clock、Memory 等 trait
     pub struct SyscallContext;
 
+    /// 从指定进程的用户地址空间中读取应用名，并在内嵌应用表中查找其 ELF 数据。
+    ///
+    /// `path` 是用户态字符串地址，`count` 是字符串长度（不含结尾 '\0'）。
+    /// 读取前会通过 `translate` 检查该地址范围对用户可读。
+    fn find_app(process: &ProcStruct, path: usize, count: usize) -> Option<ElfFile<'static>> {
+        const READABLE: VmFlags<Sv39> = build_flags("RV");
+        process
+            .address_space
+            .translate::<u8>(VAddr::new(path), READABLE)
+            .map(|ptr| unsafe {
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.as_ptr(), count))
+            })
+            .and_then(|name| APPS.get(name))
+            .and_then(|input| ElfFile::new(input).ok())
+    }
+
     /// IO 系统调用实现：write 和 read
     impl IO for SyscallContext {
         /// write 系统调用：将数据写入标准输出
@@ -582,28 +610,19 @@ mod impls {
         /// 根据用户传入的程序名（需地址翻译），查找对应的 ELF 数据，
         /// 替换当前进程的地址空间。
         fn exec(&self, _caller: Caller, path: usize, count: usize) -> isize {
-            const READABLE: VmFlags<Sv39> = build_flags("RV");
             let current = PROCESSOR.get_mut().current().unwrap();
-            current
-                .address_space
-                .translate::<u8>(VAddr::new(path), READABLE)
-                .map(|ptr| unsafe {
-                    core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr.as_ptr(), count))
-                })
-                .and_then(|name| APPS.get(name))
-                .and_then(|input| ElfFile::new(input).ok())
-                .map_or_else(
-                    || {
-                        log::error!("unknown app, select one in the list: ");
-                        APPS.keys().for_each(|app| println!("{app}"));
-                        println!();
-                        -1
-                    },
-                    |data| {
-                        current.exec(data);
-                        0
-                    },
-                )
+            match find_app(current, path, count) {
+                Some(data) => {
+                    current.exec(data);
+                    0
+                }
+                None => {
+                    log::error!("unknown app, select one in the list: ");
+                    APPS.keys().for_each(|app| println!("{app}"));
+                    println!();
+                    -1
+                }
+            }
         }
 
         /// wait 系统调用：等待子进程退出
@@ -641,16 +660,39 @@ mod impls {
         /// spawn 系统调用：创建新进程并直接执行指定程序
         ///
         /// 与 fork+exec 不同，spawn 直接从 ELF 创建新进程，
-        /// 无需复制父进程地址空间。
+        /// 无需复制父进程地址空间，也不改变父进程的执行流。
         ///
-        /// TODO: 实现 spawn 系统调用（练习题）
-        fn spawn(&self, _caller: Caller, _path: usize, _count: usize) -> isize {
-            let current = PROCESSOR.get_mut().current().unwrap();
-            tg_console::log::info!(
-                "spawn: parent pid = {}, not implemented",
-                current.pid.get_usize()
-            );
-            -1
+        /// - `path`：目标程序名在用户空间中的地址
+        /// - `count`：程序名的字节长度
+        ///
+        /// 成功返回子进程 PID，失败（无效文件名等）返回 -1。
+        fn spawn(&self, _caller: Caller, path: usize, count: usize) -> isize {
+            let processor: *mut PManager<ProcStruct, ProcManager> = PROCESSOR.get_mut() as *mut _;
+
+            // 1. 读取路径并查找对应的 ELF；整个过程只借用当前进程的地址空间。
+            let app = {
+                let current = unsafe { (*processor).current().unwrap() };
+                find_app(current, path, count)
+            };
+            let Some(elf) = app else {
+                log::error!("spawn: unknown app");
+                return -1;
+            };
+
+            // 2. 记录父进程 PID，供进程树 / wait 使用。
+            let parent_pid = unsafe { (*processor).current().unwrap().pid };
+
+            // 3. 直接从 ELF 构建新进程（不复制父进程地址空间）。
+            let Some(process) = ProcStruct::from_elf(elf) else {
+                log::error!("spawn: invalid elf");
+                return -1;
+            };
+            let pid = process.pid;
+
+            // 4. 加入进程管理器，父进程为当前进程；新进程随即进入就绪队列。
+            unsafe { (*processor).add(pid, process, parent_pid) };
+
+            pid.get_usize() as isize
         }
 
         /// sbrk 系统调用：调整进程堆空间大小
@@ -678,15 +720,16 @@ mod impls {
 
         /// set_priority 系统调用：设置当前进程优先级
         ///
-        /// TODO: 实现 set_priority 系统调用（练习题：stride 调度算法）
+        /// stride 调度要求优先级 `prio >= 2`：
+        /// - 合法：更新进程的 priority 与 pass（pass = BIG_STRIDE / prio），返回 prio
+        /// - 非法（prio < 2）：不做任何修改，返回 -1
         fn set_priority(&self, _caller: Caller, prio: isize) -> isize {
+            if prio < 2 {
+                return -1;
+            }
             let current = PROCESSOR.get_mut().current().unwrap();
-            tg_console::log::info!(
-                "set_priority: pid = {}, prio = {}, not implemented",
-                current.pid.get_usize(),
-                prio
-            );
-            -1
+            current.set_priority(prio as usize);
+            prio
         }
     }
 
@@ -728,10 +771,15 @@ mod impls {
     impl Memory for SyscallContext {
         /// mmap 系统调用：映射匿名内存
         ///
-        /// TODO: 实现 mmap 系统调用（练习题）
+        /// 仅支持匿名映射（不处理 fd/offset）：
+        /// - `addr` 必须非 0 且按页对齐，`len` 必须非 0
+        /// - `prot` 只允许低 3 位（R/W/X），且不能为 0
+        /// - 目标区间不能与已有映射重叠
+        ///
+        /// 成功返回 0，失败返回 -1。
         fn mmap(
             &self,
-            _caller: Caller,
+            caller: Caller,
             addr: usize,
             len: usize,
             prot: i32,
@@ -739,21 +787,110 @@ mod impls {
             _fd: i32,
             _offset: usize,
         ) -> isize {
-            tg_console::log::info!(
-                "mmap: addr = {addr:#x}, len = {len}, prot = {prot}, not implemented"
-            );
-            -1
+            const PAGE_SIZE: usize = 1 << Sv39::PAGE_BITS;
+            const PAGE_MASK: usize = PAGE_SIZE - 1;
+
+            // 参数合法性检查：地址非 0 且页对齐、长度非 0、prot 合法。
+            if addr == 0 || (addr & PAGE_MASK) != 0 || len == 0 {
+                return -1;
+            }
+            if prot < 0 || (prot & !0x7) != 0 || (prot & 0x7) == 0 {
+                return -1;
+            }
+            let Some(end_addr) = addr.checked_add(len) else {
+                return -1;
+            };
+
+            let start = VAddr::<Sv39>::new(addr).floor();
+            let end = VAddr::<Sv39>::new(end_addr).ceil();
+
+            let process = match PROCESSOR
+                .get_mut()
+                .get_task(ProcId::from_usize(caller.entity))
+            {
+                Some(process) => process,
+                None => return -1,
+            };
+
+            // 不允许与已有映射区间重叠（包括部分重叠）。
+            if process
+                .address_space
+                .areas
+                .iter()
+                .any(|area| area.start < end && start < area.end)
+            {
+                return -1;
+            }
+
+            // 把 prot 转换为页表标志位（用户态 + R/W/X + 有效）。
+            let mut flags = String::new();
+            flags.push('U');
+            flags.push(if prot & 0x1 != 0 { 'R' } else { '_' });
+            flags.push(if prot & 0x2 != 0 { 'W' } else { '_' });
+            flags.push(if prot & 0x4 != 0 { 'X' } else { '_' });
+            flags.push('V');
+            let Ok(flags) = flags.parse::<VmFlags<Sv39>>() else {
+                return -1;
+            };
+
+            // 检查页面数量乘以页大小是否会溢出。
+            let pages = end.val() - start.val();
+            if pages.checked_mul(PAGE_SIZE).is_none() {
+                return -1;
+            }
+
+            process.address_space.map(start..end, &[], 0, flags);
+            0
         }
 
-        /// munmap 系统调用：取消内存映射
+        /// munmap 系统调用：取消匿名内存映射
         ///
-        /// TODO: 实现 munmap 系统调用（练习题）
-        fn munmap(&self, _caller: Caller, addr: usize, len: usize) -> isize {
-            tg_console::log::info!("munmap: addr = {addr:#x}, len = {len}, not implemented");
-            -1
+        /// 要求 `addr` 非 0 且页对齐、`len` 非 0，且区间内每一页都已被映射；
+        /// 否则返回 -1。范围按页向上取整处理。
+        fn munmap(&self, caller: Caller, addr: usize, len: usize) -> isize {
+            const PAGE_SIZE: usize = 1 << Sv39::PAGE_BITS;
+            const PAGE_MASK: usize = PAGE_SIZE - 1;
+
+            if addr == 0 || (addr & PAGE_MASK) != 0 || len == 0 {
+                return -1;
+            }
+            let Some(end_addr) = addr.checked_add(len) else {
+                return -1;
+            };
+            let start = VAddr::<Sv39>::new(addr).floor();
+            let end = VAddr::<Sv39>::new(end_addr).ceil();
+
+            let process = match PROCESSOR
+                .get_mut()
+                .get_task(ProcId::from_usize(caller.entity))
+            {
+                Some(process) => process,
+                None => return -1,
+            };
+
+            // 区间内的每一页都必须处于某个已映射区域中。
+            let mut vpn = start;
+            while vpn < end {
+                if !process
+                    .address_space
+                    .areas
+                    .iter()
+                    .any(|area| area.start <= vpn && vpn < area.end)
+                {
+                    return -1;
+                }
+                vpn = vpn + 1;
+            }
+
+            process.address_space.unmap(start..end);
+            0
         }
     }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    pub use super::*;
 }
+
 
 /// 非 RISC-V64 架构的占位实现
 ///

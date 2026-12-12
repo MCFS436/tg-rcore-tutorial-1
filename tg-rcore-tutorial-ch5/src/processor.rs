@@ -10,11 +10,12 @@
 //!
 //! ## 调度算法
 //!
-//! 当前使用简单的 **先进先出（FIFO）** / **时间片轮转（RR）** 调度：
-//! - `add`：将进程加入就绪队列尾部
-//! - `fetch`：从就绪队列头部取出下一个要执行的进程
+//! 使用 **stride 调度算法**：
+//! - 每个进程维护 `stride`（已经运行的“长度”）和 `pass`（每次调度后的增量）
+//! - `pass = BIG_STRIDE / priority`，优先级越高，pass 越小，获得的 CPU 时间越多
+//! - `fetch`：在就绪进程中选出 stride 最小者，并将其 stride 加上自己的 pass
 //!
-//! 练习题要求实现 **stride 调度算法**，需要修改此模块。
+//! 测例规模很小，这里直接线性扫描就绪队列找最小值，简单且不易出错。
 //!
 //! 教程阅读建议：
 //!
@@ -26,6 +27,12 @@ use crate::process::Process;
 use alloc::collections::{BTreeMap, VecDeque};
 use core::cell::UnsafeCell;
 use tg_task_manage::{Manage, PManager, ProcId, Schedule};
+
+/// stride 值过大时的重基准阈值。
+///
+/// 当某个进程的 stride 超过该值时，从所有进程中减去当前的最小 stride，
+/// 使数值整体回落，从而避免 `usize` 溢出后发生错误的优先级反转。
+const REBASE_THRESHOLD: usize = usize::MAX / 2;
 
 /// 处理器全局管理器
 ///
@@ -61,11 +68,12 @@ pub static PROCESSOR: Processor = Processor::new();
 /// - `tasks`：以 ProcId 为键的进程映射表，存储所有进程实体
 /// - `ready_queue`：就绪队列，存储等待执行的进程 PID
 ///
-/// 当前使用 FIFO/RR 调度策略。练习题要求改为 stride 调度算法。
+/// 调度策略为 stride 调度：`fetch` 时选择 stride 最小的就绪进程，
+/// 并把该进程的 stride 增加其对应的 pass。
 pub struct ProcManager {
     /// 所有进程实体的映射表
     tasks: BTreeMap<ProcId, Process>,
-    /// 就绪队列（FIFO 调度）
+    /// 就绪队列（stride 调度，fetch 时扫描取最小值）
     ready_queue: VecDeque<ProcId>,
 }
 
@@ -100,15 +108,49 @@ impl Manage<Process, ProcId> for ProcManager {
     }
 }
 
-/// 实现 Schedule trait：进程调度（当前为 FIFO/RR）
+/// 实现 Schedule trait：stride 调度
 impl Schedule<ProcId> for ProcManager {
     /// 将进程加入就绪队列尾部
+    ///
+    /// stride 调度本身与入队顺序无关，这里仅把进程加入“可运行集合”。
     fn add(&mut self, id: ProcId) {
         self.ready_queue.push_back(id);
     }
 
-    /// 从就绪队列头部取出下一个要执行的进程
+    /// 从就绪队列中取出 stride 最小的进程，并累加其 stride
+    ///
+    /// 若存在多个 stride 相同的最小值，取就绪队列中靠前的一个，
+    /// 这样既保证公平，也避免某些进程被长期饿死。
     fn fetch(&mut self) -> Option<ProcId> {
-        self.ready_queue.pop_front()
+        // 线性扫描所有就绪进程，找到 stride 最小者的下标。
+        let mut best: Option<(usize, usize, ProcId)> = None; // (stride, index, pid)
+        for (index, &pid) in self.ready_queue.iter().enumerate() {
+            let Some(task) = self.tasks.get(&pid) else {
+                continue;
+            };
+            match best {
+                // 严格小于才替换，因此相等时保留更靠前的进程。
+                Some((best_stride, _, _)) if best_stride <= task.stride => {}
+                _ => best = Some((task.stride, index, pid)),
+            }
+        }
+        let (_, index, pid) = best?;
+        // 选中的进程离开就绪队列，开始运行。
+        self.ready_queue.remove(index);
+
+        if let Some(task) = self.tasks.get_mut(&pid) {
+            // 获得调度后，stride 累加自己的 pass。
+            task.stride = task.stride.saturating_add(task.pass);
+        }
+
+        // 防止 stride 无限增长导致溢出：必要时整体减去最小 stride。
+        let min_stride = self.tasks.values().map(|task| task.stride).min()?;
+        if min_stride >= REBASE_THRESHOLD {
+            for task in self.tasks.values_mut() {
+                task.stride -= min_stride;
+            }
+        }
+
+        Some(pid)
     }
 }

@@ -50,9 +50,44 @@ pub struct Process {
     pub heap_bottom: usize,
     /// 当前程序 break 位置（堆顶），通过 sbrk 调整
     pub program_brk: usize,
+    /// 当前 stride 值，用于 stride 调度；进程初始 stride 为 0
+    pub stride: usize,
+    /// 进程优先级（stride 调度要求 >= 2），进程初始优先级为 16
+    pub priority: usize,
+    /// stride 的累加步长，满足 `pass = BIG_STRIDE / priority`
+    pub pass: usize,
 }
 
 impl Process {
+    /// stride 调度算法中的大常数。
+    ///
+    /// 取一个适中的值，既能减小整数除法带来的误差，又不会很快溢出。
+    pub const BIG_STRIDE: usize = 1 << 20;
+
+    /// 进程默认优先级。
+    pub const DEFAULT_PRIORITY: usize = 16;
+
+    /// 返回新进程的初始调度参数 `(stride, priority, pass)`。
+    ///
+    /// 新进程（无论来自 ELF、fork 还是 spawn）初始 stride 为 0，
+    /// 初始优先级为 16，因此初始 pass 为 `BIG_STRIDE / 16`。
+    #[inline]
+    pub const fn default_sched() -> (usize, usize, usize) {
+        let priority = Self::DEFAULT_PRIORITY;
+        (0, priority, Self::BIG_STRIDE / priority)
+    }
+
+    /// 设置进程优先级，并同步更新 stride 的累加步长 pass。
+    ///
+    /// 调用者需保证 `priority >= 2`（由 set_priority 系统调用检查）。
+    #[inline]
+    pub fn set_priority(&mut self, priority: usize) {
+        self.priority = priority;
+        // 优先级可以非常大（测例允许 isize::MAX），除法结果可能为 0。
+        // 此时至少保留 1，避免 stride 永远不增长导致该进程独占 CPU。
+        self.pass = (Self::BIG_STRIDE / priority).max(1);
+    }
+
     /// exec 系统调用的核心实现：用新程序替换当前进程
     ///
     /// 替换地址空间和上下文，但保留 PID。
@@ -83,12 +118,17 @@ impl Process {
         // 构建子进程的 satp 值（Mode=Sv39 | 根页表物理页号）
         let satp = (8 << 60) | address_space.root_ppn().val();
         let foreign_ctx = ForeignContext { context, satp };
+        // 新进程使用默认的 stride 调度参数
+        let (stride, priority, pass) = Self::default_sched();
         Some(Self {
             pid,
             context: foreign_ctx,
             address_space,
             heap_bottom: self.heap_bottom,
             program_brk: self.program_brk,
+            stride,
+            priority,
+            pass,
         })
     }
 
@@ -186,12 +226,17 @@ impl Process {
         // 设置用户栈指针
         *context.sp_mut() = 1 << 38;
 
+        // 新进程使用默认的 stride 调度参数
+        let (stride, priority, pass) = Self::default_sched();
         Some(Self {
             pid: ProcId::new(),
             context: ForeignContext { context, satp },
             address_space,
             heap_bottom,
             program_brk: heap_bottom,
+            stride,
+            priority,
+            pass,
         })
     }
 

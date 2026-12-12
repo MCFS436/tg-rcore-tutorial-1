@@ -82,14 +82,32 @@ impl FSManager for FileSystem {
         Some(self.root.readdir())
     }
 
-    /// 创建硬链接（TODO 练习题）
-    fn link(&self, _src: &str, _dst: &str) -> isize {
-        unimplemented!()
+    /// 创建硬链接（练习题）
+    ///
+    /// 在根目录中为 `src` 对应的 inode 新增一个名为 `dst` 的目录项，
+    /// 并增加该 inode 的硬链接计数。源文件不存在、目标已存在或
+    /// 新旧名字相同都返回 -1。
+    fn link(&self, src: &str, dst: &str) -> isize {
+        if src == dst {
+            return -1;
+        }
+        // 源 inode 必须存在；目标路径不应已存在（避免覆盖已有文件）。
+        let Some(src_inode) = self.root.find(src) else {
+            return -1;
+        };
+        if self.root.find(dst).is_some() {
+            return -1;
+        }
+        self.root.link(dst, src_inode.inode_id());
+        0
     }
 
-    /// 删除硬链接（TODO 练习题）
-    fn unlink(&self, _path: &str) -> isize {
-        unimplemented!()
+    /// 删除硬链接（练习题）
+    ///
+    /// 删除根目录中名为 `path` 的目录项并减少对应 inode 的链接计数；
+    /// 计数归零时回收 inode 及其数据块。文件不存在返回 -1。
+    fn unlink(&self, path: &str) -> isize {
+        self.root.unlink(path)
     }
 }
 

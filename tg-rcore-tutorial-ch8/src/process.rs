@@ -24,8 +24,8 @@
 //! - 最后结合 `processor.rs` 看线程生命周期与进程资源回收的关系。
 
 use crate::{
-    build_flags, fs::Fd, map_portal, parse_flags, processor::ProcessorInner, Sv39, Sv39Manager,
-    PROCESSOR,
+    build_flags, deadlock::DeadlockDetector, fs::Fd, map_portal, parse_flags,
+    processor::ProcessorInner, Sv39, Sv39Manager, PROCESSOR,
 };
 use alloc::{alloc::alloc_zeroed, boxed::Box, sync::Arc, vec::Vec};
 use core::alloc::Layout;
@@ -84,6 +84,12 @@ pub struct Process {
     pub mutex_list: Vec<Option<Arc<dyn MutexTrait>>>,
     /// 条件变量列表（**本章新增**，所有线程共享）
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// 是否启用死锁检测（练习新增，由 `enable_deadlock_detect` 设置）
+    pub deadlock_detect: bool,
+    /// 互斥锁资源的死锁检测状态（练习新增）
+    pub mutex_detector: DeadlockDetector,
+    /// 信号量资源的死锁检测状态（练习新增）
+    pub semaphore_detector: DeadlockDetector,
 }
 
 impl Process {
@@ -134,6 +140,10 @@ impl Process {
                 semaphore_list: Vec::new(),
                 mutex_list: Vec::new(),
                 condvar_list: Vec::new(),
+                // 死锁检测状态不继承：子进程使用全新的空检测器
+                deadlock_detect: false,
+                mutex_detector: DeadlockDetector::new(),
+                semaphore_detector: DeadlockDetector::new(),
             },
             thread,
         ))
@@ -206,6 +216,9 @@ impl Process {
                 semaphore_list: Vec::new(),
                 mutex_list: Vec::new(),
                 condvar_list: Vec::new(),
+                deadlock_detect: false,
+                mutex_detector: DeadlockDetector::new(),
+                semaphore_detector: DeadlockDetector::new(),
             },
             thread,
         ))

@@ -9,7 +9,7 @@
 //! - **任务控制块（TCB）**：管理每个任务的上下文、状态和资源
 //! - **协作式调度**：任务通过 `yield` 系统调用主动让出 CPU
 //! - **抢占式调度**：通过时钟中断强制切换任务，实现时间片轮转
-//! - **系统调用**：`write`、`exit`、`yield`、`clock_gettime`
+//! - **系统调用**：`write`、`exit`、`yield`、`clock_gettime`、`sys_trace`
 //!
 //! 教程阅读建议：
 //!
@@ -53,6 +53,43 @@ core::arch::global_asm!(include_str!(env!("APP_ASM")));
 
 // 最大支持的应用程序数量
 const APP_CAPACITY: usize = 32;
+
+// 为每个任务保留 512 个系统调用计数槽（编号 0..512，包含 sys_trace=410）；
+// 计数表位于 BSS，不占用内核启动栈。超出此范围的编号不会被记录。
+const MAX_SYSCALL_ID: usize = 512;
+static mut SYSCALL_COUNTS: [[usize; MAX_SYSCALL_ID]; APP_CAPACITY] =
+    [[0; MAX_SYSCALL_ID]; APP_CAPACITY];
+
+/// 记录指定任务的一次系统调用。
+///
+/// 在系统调用分发前调用，因此调用 `sys_trace(2, id, 0)` 时，
+/// 本次 `sys_trace` 自身也已经计入统计。
+#[inline]
+pub(crate) fn record_syscall(task_id: usize, syscall_id: usize) {
+    if task_id >= APP_CAPACITY || syscall_id >= MAX_SYSCALL_ID {
+        return;
+    }
+
+    // 使用原始指针访问 static mut，避免创建对可变静态变量的引用。
+    unsafe {
+        let base = core::ptr::addr_of_mut!(SYSCALL_COUNTS).cast::<usize>();
+        let slot = base.add(task_id * MAX_SYSCALL_ID + syscall_id);
+        *slot = (*slot).saturating_add(1);
+    }
+}
+
+/// 查询指定任务调用某个系统调用的累计次数。
+#[inline]
+pub(crate) fn syscall_count(task_id: usize, syscall_id: usize) -> usize {
+    if task_id >= APP_CAPACITY || syscall_id >= MAX_SYSCALL_ID {
+        return 0;
+    }
+
+    unsafe {
+        let base = core::ptr::addr_of!(SYSCALL_COUNTS).cast::<usize>();
+        *base.add(task_id * MAX_SYSCALL_ID + syscall_id)
+    }
+}
 
 // 定义内核入口点：分配 (APP_CAPACITY + 2) * 8 KiB = 272 KiB 的内核栈
 // 比第二章更大，因为需要同时容纳多个任务的内核上下文。
@@ -149,7 +186,7 @@ extern "C" fn rust_main() -> ! {
                     // ─── 系统调用：用户程序执行了 ecall 指令 ───
                     Trap::Exception(Exception::UserEnvCall) => {
                         use task::SchedulingEvent as Event;
-                        match tcb.handle_syscall() {
+                        match tcb.handle_syscall(i) {
                             // 普通系统调用（如 write）：处理完成后继续运行当前任务
                             Event::None => continue,
                             // exit 系统调用：任务主动退出
@@ -294,24 +331,34 @@ mod impls {
         }
     }
 
-    /// Trace 系统调用实现（练习题需要完成的部分）
+    /// Trace 系统调用实现（系统调用号 410）。
     ///
-    /// 当前为占位实现，返回 -1 表示未实现。
-    /// 学生需要在练习中实现 trace 功能，支持：
-    /// - 读取用户内存（trace_request=0）
-    /// - 写入用户内存（trace_request=1）
-    /// - 查询系统调用计数（trace_request=2）
+    /// - `trace_request = 0`：读取用户地址处的一个字节，按无符号数返回；
+    /// - `trace_request = 1`：将 `data` 的最低一个字节写入用户地址；
+    /// - `trace_request = 2`：查询当前任务指定系统调用的累计次数。
+    ///
+    /// 用户程序需要保证读写地址有效且可访问。
     impl Trace for SyscallContext {
         #[inline]
         fn trace(
             &self,
-            _caller: Caller,
-            _trace_request: usize,
-            _id: usize,
-            _data: usize,
+            caller: Caller,
+            trace_request: usize,
+            id: usize,
+            data: usize,
         ) -> isize {
-            tg_console::log::info!("trace: not implemented");
-            -1
+            match trace_request {
+                // 读取一个 u8；转成 isize 时会进行零扩展，返回范围为 0..=255。
+                0 => unsafe { core::ptr::read(id as *const u8) as isize },
+                // 只写入 data 的最低 8 位。
+                1 => {
+                    unsafe { core::ptr::write(id as *mut u8, data as u8) };
+                    0
+                }
+                // caller.entity 在 handle_syscall 中设置为当前任务编号。
+                2 => crate::syscall_count(caller.entity as usize, id) as isize,
+                _ => -1,
+            }
         }
     }
 }
