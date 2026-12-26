@@ -1,0 +1,443 @@
+diff --git a/tg-rcore-tutorial-ch8/src/deadlock.rs b/tg-rcore-tutorial-ch8/src/deadlock.rs
+index 719189c..c8f5719 100644
+--- a/tg-rcore-tutorial-ch8/src/deadlock.rs
++++ b/tg-rcore-tutorial-ch8/src/deadlock.rs
+@@ -32,6 +32,30 @@
+ use alloc::{collections::BTreeMap, vec::Vec};
+ use tg_task_manage::ThreadId;
+ 
++/// 把互斥锁编号编码成统一资源号。
++///
++/// 统一资源号的最低位表示资源类型：偶数表示互斥锁，奇数表示信号量。
++/// 这样同一张 Available/Allocation/Need 矩阵就能同时分析两类资源，
++/// 也使得线程等待“锁 A 并持有信号量 B”的混合环路可以被检测到。
++pub(crate) fn mutex_resource(id: usize) -> usize {
++    id << 1
++}
++
++/// 把信号量编号编码成统一资源号。
++pub(crate) fn semaphore_resource(id: usize) -> usize {
++    (id << 1) | 1
++}
++
++/// 从统一资源号还原互斥锁或信号量在本进程列表中的下标。
++pub(crate) fn resource_index(res: usize) -> usize {
++    res >> 1
++}
++
++/// 判断统一资源号是否对应信号量。
++pub(crate) fn resource_is_semaphore(res: usize) -> bool {
++    res & 1 != 0
++}
++
+ /// 单类同步原语（mutex 或 semaphore）的死锁检测器。
+ ///
+ /// 资源以 `usize` 编号（与 `Process` 中 `mutex_list` / `semaphore_list`
+@@ -162,6 +186,65 @@ impl DeadlockDetector {
+         row
+     }
+ 
++    /// 返回某线程当前实际持有的全部资源（资源号，数量）。
++    ///
++    /// 线程退出时，内核据此逐个解锁互斥锁或释放信号量，而不是只把矩阵清零。
++    pub(crate) fn allocations_of(&self, tid: ThreadId) -> Vec<(usize, usize)> {
++        self.allocation
++            .get(&tid)
++            .map(|row| {
++                row.iter()
++                    .enumerate()
++                    .filter(|(_, count)| **count > 0)
++                    .map(|(res, count)| (res, *count))
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
++
++    /// 从检测器中删除一个已经退出的线程。
++    ///
++    /// 调用前应先通过真实同步原语归还该线程持有的资源，否则 Available 会
++    /// 与实际系统状态不一致。这里只负责清理残留的矩阵行。
++    pub(crate) fn forget_thread(&mut self, tid: ThreadId) {
++        self.allocation.remove(&tid);
++        self.need.remove(&tid);
++    }
++
++    /// 生成便于输出排障信息的线程资源快照。
++    ///
++    /// 返回值依次为 (线程号, 已持有资源, 正在等待资源)，每项资源记录为
++    /// (统一资源号, 数量)，并只保留非零项。
++    pub(crate) fn snapshot(&self) -> Vec<(ThreadId, Vec<(usize, usize)>, Vec<(usize, usize)>)> {
++        let mut tids: Vec<ThreadId> = self
++            .allocation
++            .keys()
++            .chain(self.need.keys())
++            .copied()
++            .collect();
++        tids.sort_unstable();
++        tids.dedup();
++        tids.into_iter()
++            .map(|tid| {
++                let nonzero = |row: Option<&Vec<usize>>| -> Vec<(usize, usize)> {
++                    row.map(|row| {
++                        row.iter()
++                            .enumerate()
++                            .filter(|(_, count)| **count > 0)
++                            .map(|(res, count)| (res, *count))
++                            .collect()
++                    })
++                    .unwrap_or_default()
++                };
++                (
++                    tid,
++                    nonzero(self.allocation.get(&tid)),
++                    nonzero(self.need.get(&tid)),
++                )
++            })
++            .collect()
++    }
++
+     /// 在“假设存在一次请求”的前提下执行安全性检查。
+     ///
+     /// `request` 为 `Some((tid, res, amount))` 表示额外假设线程 `tid` 对
+diff --git a/tg-rcore-tutorial-ch8/src/main.rs b/tg-rcore-tutorial-ch8/src/main.rs
+index 91ccb66..cc4d291 100644
+--- a/tg-rcore-tutorial-ch8/src/main.rs
++++ b/tg-rcore-tutorial-ch8/src/main.rs
+@@ -162,6 +162,21 @@ static KERNEL_SPACE: KernelSpace = KernelSpace::new();
+ /// VirtIO MMIO 设备地址范围
+ pub const MMIO: &[(usize, usize)] = &[(0x1000_1000, 0x00_1000)];
+ 
++/// 结束当前线程，并在删除线程实体之前归还它持有的同步资源。
++///
++/// 这是 Lab05 的关键路径：如果只删除线程而不清理资源，等待它的线程会永久
++/// 阻塞；如果先删除线程再清理，又可能丢失资源。这里按“先归还、再唤醒、
++/// 最后删除”的顺序完成退出流程。
++unsafe fn exit_current_thread(processor: *mut ProcessorInner, exit_code: isize) {
++    let tid = unsafe { (*processor).current().unwrap().tid };
++    let pid = unsafe { (*processor).get_current_proc().unwrap().pid };
++    let waking = unsafe { (*processor).get_proc(pid).unwrap().cleanup_thread(tid) };
++    for tid in waking {
++        unsafe { (*processor).re_enque(tid) };
++    }
++    unsafe { (*processor).make_current_exited(exit_code) };
++}
++
+ /// 内核主函数
+ ///
+ /// 与第七章相比：
+@@ -169,6 +184,7 @@ pub const MMIO: &[(usize, usize)] = &[(0x1000_1000, 0x00_1000)];
+ /// - 使用 `PThreadManager`（双层管理器）替代 `PManager`
+ /// - 初始化时同时创建 Process 和 Thread
+ /// - 主循环中新增**线程阻塞**处理（SEMAPHORE_DOWN/MUTEX_LOCK/CONDVAR_WAIT）
++
+ extern "C" fn rust_main() -> ! {
+     let layout = tg_linker::KernelLayout::locate();
+     // 步骤 1：BSS 清零
+@@ -235,11 +251,11 @@ extern "C" fn rust_main() -> ! {
+                     let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
+                     match current_proc.signal.handle_signals(ctx) {
+                         SignalResult::ProcessKilled(exit_code) => unsafe {
+-                            (*processor).make_current_exited(exit_code as _)
++                            exit_current_thread(processor, exit_code as _)
+                         },
+                         _ => match syscall_ret {
+                             Ret::Done(ret) => match id {
+-                                Id::EXIT => unsafe { (*processor).make_current_exited(ret) },
++                                Id::EXIT => unsafe { exit_current_thread(processor, ret) },
+                                 // ─── 本章新增：同步原语阻塞处理 ───
+                                 // 当 semaphore_down / mutex_lock / condvar_wait 返回 -1 时，
+                                 // 表示资源不可用，将当前线程标记为阻塞态
+@@ -262,14 +278,14 @@ extern "C" fn rust_main() -> ! {
+                             },
+                             Ret::Unsupported(_) => {
+                                 log::info!("id = {id:?}");
+-                                unsafe { (*processor).make_current_exited(-2) };
++                                unsafe { exit_current_thread(processor, -2) };
+                             }
+                         },
+                     }
+                 }
+                 e => {
+                     log::error!("unsupported trap: {e:?}");
+-                    unsafe { (*processor).make_current_exited(-3) };
++                    unsafe { exit_current_thread(processor, -3) };
+                 }
+             }
+         } else {
+@@ -350,6 +366,10 @@ fn map_portal(space: &AddressSpace<Sv39, Sv39Manager>) {
+ mod impls {
+     use crate::{
+         build_flags,
++        deadlock::{
++            mutex_resource, resource_index, resource_is_semaphore, semaphore_resource,
++            DeadlockDetector,
++        },
+         fs::{read_all, Fd, FS},
+         processor::ProcessorInner,
+         Sv39, Thread, PROCESSOR,
+@@ -370,6 +390,43 @@ mod impls {
+     use tg_task_manage::{ProcId, ThreadId};
+     use xmas_elf::ElfFile;
+ 
++    /// 在拒绝一次资源请求时输出当前资源关系，便于学生把死锁成因与矩阵对照。
++    fn log_deadlock(
++        detector: &DeadlockDetector,
++        requester: ThreadId,
++        resource: usize,
++        amount: usize,
++    ) {
++        let kind = |res: usize| if resource_is_semaphore(res) { "sem" } else { "mutex" };
++        log::warn!(
++            "[DEADLOCK] tid={} requests {}#{} x{}, no safe sequence",
++            requester.get_usize(),
++            kind(resource),
++            resource_index(resource),
++            amount
++        );
++        for (tid, allocation, need) in detector.snapshot() {
++            for (res, count) in allocation {
++                log::warn!(
++                    "[RES] tid={} holds {}#{} x{}",
++                    tid.get_usize(),
++                    kind(res),
++                    resource_index(res),
++                    count
++                );
++            }
++            for (res, count) in need {
++                log::warn!(
++                    "[RES] tid={} waits {}#{} x{}",
++                    tid.get_usize(),
++                    kind(res),
++                    resource_index(res),
++                    count
++                );
++            }
++        }
++    }
++
+     // ─── Sv39 页表管理器 ───
+ 
+     /// Sv39 页表管理器
+@@ -732,7 +789,7 @@ mod impls {
+                 current_proc.semaphore_list.len() - 1
+             };
+             // 死锁检测：登记该类资源的初始可用数量
+-            current_proc.semaphore_detector.set_resource(id, res_count);
++            current_proc.resource_detector.set_resource(semaphore_resource(id), res_count);
+             id as isize
+         }
+ 
+@@ -748,11 +805,12 @@ mod impls {
+                 Arc::clone(sem)
+             };
+             let waking_tid = sem.up();
++            let res = semaphore_resource(sem_id);
+             // 死锁检测记账：当前线程释放一个资源
+-            current_proc.semaphore_detector.release(tid, sem_id);
++            current_proc.resource_detector.release(tid, res);
+             if let Some(waking_tid) = waking_tid {
+                 // 资源直接转交给被唤醒的线程，不会回到 Available
+-                current_proc.semaphore_detector.transfer(waking_tid, sem_id);
++                current_proc.resource_detector.transfer(waking_tid, res);
+                 unsafe { (*processor).re_enque(waking_tid); }
+             }
+             0
+@@ -769,19 +827,21 @@ mod impls {
+                 };
+                 Arc::clone(sem)
+             };
++            let res = semaphore_resource(sem_id);
+             // 死锁检测：开启时先判断本次请求是否会让系统进入不安全状态。
+             // 注意这里只做只读的安全性检查，真正的记账在 down 返回后进行。
+             if current_proc.deadlock_detect
+-                && current_proc.semaphore_detector.request_would_deadlock(tid, sem_id, 1)
++                && current_proc.resource_detector.request_would_deadlock(tid, res, 1)
+             {
++                log_deadlock(&current_proc.resource_detector, tid, res, 1);
+                 return -0xDEAD;
+             }
+             let got = sem.down(tid);
+             if got {
+-                current_proc.semaphore_detector.record_grant(tid, sem_id);
++                current_proc.resource_detector.record_grant(tid, res);
+                 0
+             } else {
+-                current_proc.semaphore_detector.record_need(tid, sem_id);
++                current_proc.resource_detector.record_need(tid, res);
+                 -1
+             }
+         }
+@@ -802,7 +862,7 @@ mod impls {
+                 current_proc.mutex_list.len() - 1
+             };
+             // 死锁检测：一把阻塞互斥锁对应一个容量为 1 的资源
+-            current_proc.mutex_detector.set_resource(id, 1);
++            current_proc.resource_detector.set_resource(mutex_resource(id), 1);
+             id as isize
+         }
+ 
+@@ -818,10 +878,11 @@ mod impls {
+                 Arc::clone(mutex)
+             };
+             let waking_tid = mutex.unlock();
++            let res = mutex_resource(mutex_id);
+             // 死锁检测记账：当前线程释放锁；若有等待者则把锁转交给它
+-            current_proc.mutex_detector.release(tid, mutex_id);
++            current_proc.resource_detector.release(tid, res);
+             if let Some(waking_tid) = waking_tid {
+-                current_proc.mutex_detector.transfer(waking_tid, mutex_id);
++                current_proc.resource_detector.transfer(waking_tid, res);
+                 unsafe { (*processor).re_enque(waking_tid); }
+             }
+             0
+@@ -838,18 +899,20 @@ mod impls {
+                 };
+                 Arc::clone(mutex)
+             };
++            let res = mutex_resource(mutex_id);
+             // 死锁检测：开启时先判断加锁后是否安全（例如同一线程重复加锁）
+             if current_proc.deadlock_detect
+-                && current_proc.mutex_detector.request_would_deadlock(tid, mutex_id, 1)
++                && current_proc.resource_detector.request_would_deadlock(tid, res, 1)
+             {
++                log_deadlock(&current_proc.resource_detector, tid, res, 1);
+                 return -0xDEAD;
+             }
+             let locked = mutex.lock(tid);
+             if locked {
+-                current_proc.mutex_detector.record_grant(tid, mutex_id);
++                current_proc.resource_detector.record_grant(tid, res);
+                 0
+             } else {
+-                current_proc.mutex_detector.record_need(tid, mutex_id);
++                current_proc.resource_detector.record_need(tid, res);
+                 -1
+             }
+         }
+@@ -889,6 +952,18 @@ mod impls {
+             let condvar = Arc::clone(current_proc.condvar_list[condvar_id].as_ref().unwrap());
+             let mutex = Arc::clone(current_proc.mutex_list[mutex_id].as_ref().unwrap());
+             let (flag, waking_tid) = condvar.wait_with_mutex(tid, mutex);
++            let res = mutex_resource(mutex_id);
++            if !flag {
++                // 简化版 condvar 的 wait_with_mutex 会先释放当前线程的互斥锁，
++                // 再把锁转交给等待者，并让当前线程重新排队。这段锁转移也必须
++                // 反映到资源账本，否则线程退出时会把已经不在自己手里的锁
++                // 再 unlock 一次。
++                current_proc.resource_detector.release(tid, res);
++                if let Some(waking_tid) = waking_tid {
++                    current_proc.resource_detector.transfer(waking_tid, res);
++                }
++                current_proc.resource_detector.record_need(tid, res);
++            }
+             if let Some(waking_tid) = waking_tid {
+                 unsafe { (*processor).re_enque(waking_tid); }
+             }
+diff --git a/tg-rcore-tutorial-ch8/src/process.rs b/tg-rcore-tutorial-ch8/src/process.rs
+index ef298b0..51f3586 100644
+--- a/tg-rcore-tutorial-ch8/src/process.rs
++++ b/tg-rcore-tutorial-ch8/src/process.rs
+@@ -86,13 +86,78 @@ pub struct Process {
+     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+     /// 是否启用死锁检测（练习新增，由 `enable_deadlock_detect` 设置）
+     pub deadlock_detect: bool,
+-    /// 互斥锁资源的死锁检测状态（练习新增）
+-    pub mutex_detector: DeadlockDetector,
+-    /// 信号量资源的死锁检测状态（练习新增）
+-    pub semaphore_detector: DeadlockDetector,
++    /// 统一资源管理账本：互斥锁与信号量共享一张矩阵，
++    /// 以便发现跨资源类型的等待环路。
++    pub resource_detector: DeadlockDetector,
+ }
+ 
+ impl Process {
++    /// 线程退出时归还它持有的全部同步资源，并删除其检测矩阵行。
++    ///
++    /// 返回值是因此被唤醒、需要重新加入就绪队列的线程列表。调用者必须在
++    /// 删除线程实体之前完成这些操作，否则等待者会永久阻塞。
++    pub fn cleanup_thread(&mut self, tid: ThreadId) -> Vec<ThreadId> {
++        let held = self.resource_detector.allocations_of(tid);
++        let mut wake: Vec<ThreadId> = Vec::new();
++        for (res, count) in held {
++            if crate::deadlock::resource_is_semaphore(res) {
++                let index = crate::deadlock::resource_index(res);
++                let sem = self
++                    .semaphore_list
++                    .get(index)
++                    .and_then(|item| item.as_ref())
++                    .map(Arc::clone);
++                match sem {
++                    Some(sem) => {
++                        for _ in 0..count {
++                            let waking = sem.up();
++                            self.resource_detector.release(tid, res);
++                            if let Some(waking) = waking {
++                                self.resource_detector.transfer(waking, res);
++                                if !wake.contains(&waking) {
++                                    wake.push(waking);
++                                }
++                            }
++                        }
++                    }
++                    None => {
++                        for _ in 0..count {
++                            self.resource_detector.release(tid, res);
++                        }
++                    }
++                }
++            } else {
++                let index = crate::deadlock::resource_index(res);
++                let mutex = self
++                    .mutex_list
++                    .get(index)
++                    .and_then(|item| item.as_ref())
++                    .map(Arc::clone);
++                match mutex {
++                    Some(mutex) => {
++                        for _ in 0..count {
++                            let waking = mutex.unlock();
++                            self.resource_detector.release(tid, res);
++                            if let Some(waking) = waking {
++                                self.resource_detector.transfer(waking, res);
++                                if !wake.contains(&waking) {
++                                    wake.push(waking);
++                                }
++                            }
++                        }
++                    }
++                    None => {
++                        for _ in 0..count {
++                            self.resource_detector.release(tid, res);
++                        }
++                    }
++                }
++            }
++        }
++        self.resource_detector.forget_thread(tid);
++        wake
++    }
++
+     /// exec：替换当前进程的地址空间和主线程上下文
+     ///
+     /// 注意：只支持单线程进程执行 exec
+@@ -142,8 +207,7 @@ impl Process {
+                 condvar_list: Vec::new(),
+                 // 死锁检测状态不继承：子进程使用全新的空检测器
+                 deadlock_detect: false,
+-                mutex_detector: DeadlockDetector::new(),
+-                semaphore_detector: DeadlockDetector::new(),
++                resource_detector: DeadlockDetector::new(),
+             },
+             thread,
+         ))
+@@ -217,8 +281,7 @@ impl Process {
+                 mutex_list: Vec::new(),
+                 condvar_list: Vec::new(),
+                 deadlock_detect: false,
+-                mutex_detector: DeadlockDetector::new(),
+-                semaphore_detector: DeadlockDetector::new(),
++                resource_detector: DeadlockDetector::new(),
+             },
+             thread,
+         ))

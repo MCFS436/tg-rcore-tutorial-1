@@ -1,0 +1,21 @@
+# Lab01 默认只运行自定义观察程序；exercise 回归列表保持上游测例不变。
+
+[ch4]
+cases = [
+    "lab01_observe",
+    "lab01_isolation",
+]
+
+[ch4_exercise]
+cases = [
+    "ch3_sleep",
+    "ch3_sleep1",
+    "ch3_trace",
+    "ch4_mmap",
+    "ch4_mmap1",
+    "ch4_mmap2",
+    "ch4_mmap3",
+    "ch4_unmap",
+    "ch4_unmap2",
+    "ch4_trace",
+]

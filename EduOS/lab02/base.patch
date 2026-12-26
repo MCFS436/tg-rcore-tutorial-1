@@ -1,0 +1,479 @@
+diff --git a/tg-rcore-tutorial-ch4/src/main.rs b/tg-rcore-tutorial-ch4/src/main.rs
+index 4dd867a..cbc5576 100644
+--- a/tg-rcore-tutorial-ch4/src/main.rs
++++ b/tg-rcore-tutorial-ch4/src/main.rs
+@@ -9,6 +9,7 @@
+ #![allow(incomplete_features)]
+ 
+ mod process;
++mod usercopy;
+ 
+ #[macro_use]
+ extern crate tg_console;
+@@ -16,7 +17,7 @@ extern crate alloc;
+ 
+ use crate::{
+     impls::{Sv39Manager, SyscallContext},
+-    process::Process,
++    process::{PageFault, Process},
+ };
+ use alloc::{alloc::alloc, vec::Vec};
+ use core::{alloc::Layout, cell::UnsafeCell};
+@@ -57,7 +58,7 @@ core::arch::global_asm!(include_str!(env!("APP_ASM")));
+ #[unsafe(no_mangle)]
+ #[unsafe(link_section = ".text.entry")]
+ unsafe extern "C" fn _start() -> ! {
+-    const STACK_SIZE: usize = 6 * 4096;
++    const STACK_SIZE: usize = 16 * 4096;
+     #[unsafe(link_section = ".boot.stack")]
+     static mut STACK: [u8; STACK_SIZE] = [0u8; STACK_SIZE];
+     core::arch::naked_asm!(
+@@ -119,11 +120,11 @@ extern "C" fn rust_main() -> ! {
+     }
+ 
+     const PAGE: Layout = unsafe {
+-        Layout::from_size_align_unchecked(2 << Sv39::PAGE_BITS, 1 << Sv39::PAGE_BITS)
++        Layout::from_size_align_unchecked(16 << Sv39::PAGE_BITS, 1 << Sv39::PAGE_BITS)
+     };
+     let stack = unsafe { alloc(PAGE) };
+     ks.map_extern(
+-        VPN::new((1 << 26) - 2)..VPN::new(1 << 26),
++        VPN::new((1 << 26) - 16)..VPN::new(1 << 26),
+         PPN::new(stack as usize >> Sv39::PAGE_BITS),
+         build_flags("_WRV"),
+     );
+@@ -147,22 +148,29 @@ extern "C" fn schedule() -> ! {
+ 
+     unsafe { (*TRACE_BUF.0.get()).fill(0) };
+     while !unsafe { PROCESSES.get_mut().is_empty() } {
+-        let ctx = unsafe { &mut PROCESSES.get_mut()[0].context };
+-        unsafe { ctx.execute(portal, ()) };
++        {
++            let ctx = unsafe { &mut PROCESSES.get_mut()[0].context };
++            unsafe { ctx.execute(portal, ()) };
++        }
+ 
+         match scause::read().cause() {
+             scause::Trap::Exception(scause::Exception::UserEnvCall) => {
+                 use tg_syscall::{SyscallId as Id, SyscallResult as Ret};
+-                let ctx = &mut ctx.context;
+-                let id: Id = ctx.a(7).into();
+-                let args = [ctx.a(0), ctx.a(1), ctx.a(2), ctx.a(3), ctx.a(4), ctx.a(5)];
++                let (id, args) = {
++                    let ctx = unsafe { &mut PROCESSES.get_mut()[0].context.context };
++                    let id: Id = ctx.a(7).into();
++                    (id, [ctx.a(0), ctx.a(1), ctx.a(2), ctx.a(3), ctx.a(4), ctx.a(5)])
++                };
+                 if id.0 < SYS_CALL_COUNT {
+                     unsafe { (*TRACE_BUF.0.get())[id.0] = (*TRACE_BUF.0.get())[id.0].saturating_add(1) };
+                 }
+                 match tg_syscall::handle(Caller { entity: 0, flow: 0 }, id, args) {
+                     Ret::Done(ret) => match id {
+-                        Id::EXIT => { unsafe { (*TRACE_BUF.0.get()).fill(0); PROCESSES.get_mut().remove(0) }; }
++                        Id::EXIT => {
++                            unsafe { (*TRACE_BUF.0.get()).fill(0); PROCESSES.get_mut().remove(0) };
++                        }
+                         _ => {
++                            let ctx = unsafe { &mut PROCESSES.get_mut()[0].context.context };
+                             *ctx.a_mut(0) = ret as _;
+                             ctx.move_next();
+                         }
+@@ -173,11 +181,45 @@ extern "C" fn schedule() -> ! {
+                     }
+                 }
+             }
++            scause::Trap::Exception(scause::Exception::LoadPageFault) => {
++                let addr = stval::read();
++                let handled = unsafe { PROCESSES.get_mut()[0].handle_page_fault(addr, PageFault::Load) };
++                if handled {
++                    log::info!("[VM] demand page at {addr:#x} (load)");
++                    continue;
++                }
++                let sepc = unsafe { PROCESSES.get_mut()[0].context.context.pc() };
++                log::error!("unhandled load page fault addr={addr:#x}, sepc={sepc:#x}");
++                unsafe { (*TRACE_BUF.0.get()).fill(0); PROCESSES.get_mut().remove(0) };
++            }
++            scause::Trap::Exception(scause::Exception::StorePageFault) => {
++                let addr = stval::read();
++                let handled = unsafe { PROCESSES.get_mut()[0].handle_page_fault(addr, PageFault::Store) };
++                if handled {
++                    log::info!("[VM] demand page at {addr:#x} (store)");
++                    continue;
++                }
++                let sepc = unsafe { PROCESSES.get_mut()[0].context.context.pc() };
++                log::error!("unhandled store page fault addr={addr:#x}, sepc={sepc:#x}");
++                unsafe { (*TRACE_BUF.0.get()).fill(0); PROCESSES.get_mut().remove(0) };
++            }
++            scause::Trap::Exception(scause::Exception::InstructionPageFault) => {
++                let addr = stval::read();
++                let handled = unsafe { PROCESSES.get_mut()[0].handle_page_fault(addr, PageFault::Instruction) };
++                if handled {
++                    log::info!("[VM] demand page at {addr:#x} (instruction)");
++                    continue;
++                }
++                let sepc = unsafe { PROCESSES.get_mut()[0].context.context.pc() };
++                log::error!("unhandled instruction page fault addr={addr:#x}, sepc={sepc:#x}");
++                unsafe { (*TRACE_BUF.0.get()).fill(0); PROCESSES.get_mut().remove(0) };
++            }
+             e => {
++                let sepc = unsafe { PROCESSES.get_mut()[0].context.context.pc() };
+                 log::error!(
+                     "unsupported trap = {e:?}, stval = {:#x}, sepc = {:#x}",
+                     stval::read(),
+-                    ctx.context.pc()
++                    sepc
+                 );
+                 unsafe { (*TRACE_BUF.0.get()).fill(0); PROCESSES.get_mut().remove(0) };
+             }
+@@ -226,8 +268,8 @@ fn kernel_space(
+ }
+ 
+ mod impls {
+-    use crate::{build_flags, Sv39, TRACE_BUF, SYS_CALL_COUNT, PROCESSES};
+-    use alloc::{alloc::alloc_zeroed, collections::BTreeMap, string::String};
++    use crate::{build_flags, process::VmArea, Sv39, TRACE_BUF, SYS_CALL_COUNT, PROCESSES};
++    use alloc::{alloc::alloc_zeroed, collections::BTreeMap, string::String, vec::Vec};
+     use core::{alloc::Layout, ptr::NonNull};
+     use tg_kernel_vm::{
+         page_table::{MmuMeta, Pte, VAddr, VmFlags, PPN},
+@@ -387,15 +429,42 @@ mod impls {
+                     if id >= SYS_CALL_COUNT { return -1; }
+                     unsafe { (*TRACE_BUF.0.get())[id] as isize }
+                 }
++                // 读取 [virtual_bytes, resident_pages, page_faults, allocated_pages]。
++                3 => {
++                    let record = [
++                        process.vm_stats.virtual_bytes,
++                        process.vm_stats.resident_pages,
++                        process.vm_stats.page_faults,
++                        process.vm_stats.allocated_pages,
++                    ];
++                    let bytes = unsafe {
++                        core::slice::from_raw_parts(
++                            record.as_ptr() as *const u8,
++                            core::mem::size_of::<usize>() * record.len(),
++                        )
++                    };
++                    if crate::usercopy::copy_to_user(&process.address_space, data, bytes) { 0 } else { -1 }
++                }
++                // 只有不存在 mmap 区域时才能重置，避免统计与真实映射脱节。
++                4 => {
++                    if !process.vm_areas.is_empty() {
++                        return -1;
++                    }
++                    process.vm_stats = crate::process::VmStats::default();
++                    0
++                }
+                 _ => -1,
+             }
+         }
+     }
+ 
+     impl Memory for SyscallContext {
+-        fn mmap(&self, caller: Caller, addr: usize, len: usize, prot: i32, _flags: i32, _fd: i32, _offset: usize) -> isize {
++        fn mmap(&self, caller: Caller, addr: usize, len: usize, prot: i32, flags: i32, _fd: i32, _offset: usize) -> isize {
++            const LAZY: i32 = 1;
+             if addr == 0 || (addr & (1 << Sv39::PAGE_BITS) - 1) != 0 || len == 0 { return -1; }
+             if prot < 0 || prot & !0x7 != 0 || prot & 0x7 == 0 { return -1; }
++            if flags < 0 || flags & !LAZY != 0 { return -1; }
++            let lazy = flags & LAZY != 0;
+ 
+             let page_size = 1usize << Sv39::PAGE_BITS;
+             let start = VAddr::<Sv39>::new(addr).floor();
+@@ -405,22 +474,32 @@ mod impls {
+                 Some(p) => p,
+                 None => return -1,
+             };
+-            if process.address_space.areas.iter().any(|area| area.start < end && start < area.end) {
++            // 既要避开已经建立映射的程序/栈/堆，也要避开尚未访问的懒分配预约区。
++            if process.address_space.areas.iter().any(|area| area.start < end && start < area.end)
++                || process.vm_areas.iter().any(|area| area.start < end && start < area.end)
++            {
+                 return -1;
+             }
+ 
+-            let mut flags = String::new();
+-            flags.push('U');
+-            if prot & 0x1 != 0 { flags.push('R'); } else { flags.push('_'); }
+-            if prot & 0x2 != 0 { flags.push('W'); } else { flags.push('_'); }
+-            if prot & 0x4 != 0 { flags.push('X'); } else { flags.push('_'); }
+-            flags.push('V');
+-            let flags = match flags.parse::<VmFlags<Sv39>>() { Ok(v) => v, Err(_) => return -1 };
++            let mut attr = String::new();
++            attr.push('U');
++            if prot & 0x1 != 0 { attr.push('R'); } else { attr.push('_'); }
++            if prot & 0x2 != 0 { attr.push('W'); } else { attr.push('_'); }
++            if prot & 0x4 != 0 { attr.push('X'); } else { attr.push('_'); }
++            attr.push('V');
++            let vm_flags = match attr.parse::<VmFlags<Sv39>>() { Ok(v) => v, Err(_) => return -1 };
+ 
+             let count = (end.val() - start.val()) as usize;
+-            let size = count.checked_mul(page_size);
+-            if size.is_none() { return -1; }
+-            process.address_space.map(start..end, &[], 0, flags);
++            let size = match count.checked_mul(page_size) { Some(v) => v, None => return -1 };
++            if !lazy {
++                process.address_space.map(start..end, &[], 0, vm_flags);
++            }
++            process.vm_areas.push(VmArea { start, end, flags: vm_flags, lazy });
++            process.vm_stats.virtual_bytes = process.vm_stats.virtual_bytes.saturating_add(size);
++            if !lazy {
++                process.vm_stats.resident_pages = process.vm_stats.resident_pages.saturating_add(count);
++                process.vm_stats.allocated_pages = process.vm_stats.allocated_pages.saturating_add(count);
++            }
+             0
+         }
+ 
+@@ -434,14 +513,54 @@ mod impls {
+                 None => return -1,
+             };
+ 
+-            let mut vpn = start;
+-            while vpn < end {
+-                if !process.address_space.areas.iter().any(|area| area.start <= vpn && vpn < area.end) {
++            // 懒分配区域的页可能尚未真正映射，因此 munmap 的合法性按 mmap 预约
++            // 范围判断，而不是按页表项是否存在判断。
++            let mut cursor = start;
++            while cursor < end {
++                let Some(area) = process
++                    .vm_areas
++                    .iter()
++                    .find(|area| area.start <= cursor && cursor < area.end)
++                else {
+                     return -1;
++                };
++                cursor = area.end;
++            }
++
++            // 只撤销真正建立过页表映射的子区间。懒分配区域里尚未访问的页没有
++            // PTE，直接整段 unmap 会触发页管理器的无效页号路径（本实验的基线
++            // 版本尚未处理该边界）。
++            let mut mapped_ranges = Vec::new();
++            let mut resident = 0usize;
++            for area in process.address_space.areas.iter() {
++                let s = if area.start > start { area.start } else { start };
++                let e = if area.end < end { area.end } else { end };
++                if s < e {
++                    resident += e.val() - s.val();
++                    mapped_ranges.push((s, e));
++                }
++            }
++            for (s, e) in mapped_ranges {
++                process.address_space.unmap(s..e);
++            }
++
++            let mut remaining = Vec::new();
++            for area in process.vm_areas.drain(..) {
++                if area.end <= start || area.start >= end {
++                    remaining.push(area);
++                } else {
++                    if area.start < start {
++                        remaining.push(VmArea { end: start, ..area });
++                    }
++                    if area.end > end {
++                        remaining.push(VmArea { start: end, ..area });
++                    }
+                 }
+-                vpn = vpn + 1;
+             }
+-            process.address_space.unmap(start..end);
++            process.vm_areas = remaining;
++            let bytes = (end.val() - start.val()) as usize * (1 << Sv39::PAGE_BITS);
++            process.vm_stats.virtual_bytes = process.vm_stats.virtual_bytes.saturating_sub(bytes);
++            process.vm_stats.resident_pages = process.vm_stats.resident_pages.saturating_sub(resident);
+             0
+         }
+     }
+diff --git a/tg-rcore-tutorial-ch4/src/process.rs b/tg-rcore-tutorial-ch4/src/process.rs
+index 238bde5..238a01e 100644
+--- a/tg-rcore-tutorial-ch4/src/process.rs
++++ b/tg-rcore-tutorial-ch4/src/process.rs
+@@ -21,11 +21,12 @@
+ 
+ use crate::{build_flags, parse_flags, Sv39, Sv39Manager};
+ use alloc::alloc::alloc_zeroed;
++use alloc::vec::Vec;
+ use core::alloc::Layout;
+ use tg_console::log;
+ use tg_kernel_context::{foreign::ForeignContext, LocalContext};
+ use tg_kernel_vm::{
+-    page_table::{MmuMeta, VAddr, PPN, VPN},
++    page_table::{MmuMeta, VAddr, VmFlags, PPN, VPN},
+     AddressSpace,
+ };
+ use xmas_elf::{
+@@ -33,6 +34,47 @@ use xmas_elf::{
+     program, ElfFile,
+ };
+ 
++/// 一次缺页的访问类型。
++#[derive(Clone, Copy, Debug)]
++pub(crate) enum PageFault {
++    /// 读访问引发的缺页。
++    Load,
++    /// 写访问引发的缺页。
++    Store,
++    /// 取指令引发的缺页。
++    Instruction,
++}
++
++/// 一次 mmap 留下的虚拟区域描述。
++///
++/// `areas` 记录已经建立页表映射的区间；本结构则记录 mmap 的完整预约范围。
++/// 懒分配区域在被访问前只存在于这里，因此既不会占用物理页，也不会被后来的
++/// mmap 覆盖。
++#[derive(Clone, Copy)]
++pub(crate) struct VmArea {
++    /// 起始虚拟页号。
++    pub(crate) start: VPN<Sv39>,
++    /// 结束虚拟页号（不含）。
++    pub(crate) end: VPN<Sv39>,
++    /// 该区域的页表属性。
++    pub(crate) flags: VmFlags<Sv39>,
++    /// 是否按需分配。
++    pub(crate) lazy: bool,
++}
++
++/// 面向学生的虚拟内存统计信息。
++#[derive(Clone, Copy, Default)]
++pub struct VmStats {
++    /// 当前仍处于 mmap 预约范围内的虚拟字节数。
++    pub virtual_bytes: usize,
++    /// 当前实际驻留的物理页数（对应 mmap 区域）。
++    pub resident_pages: usize,
++    /// 成功处理的按需缺页次数。
++    pub page_faults: usize,
++    /// 自上次重置以来为 mmap 区域分配的物理页总数（含立即分配）。
++    pub allocated_pages: usize,
++}
++
+ /// 进程结构体
+ ///
+ /// 包含进程运行所需的全部信息：
+@@ -49,6 +91,10 @@ pub struct Process {
+     pub heap_bottom: usize,
+     /// 当前程序 break 位置（堆顶）
+     pub program_brk: usize,
++    /// 所有 mmap 区域的预约信息（包含尚未分配物理页的懒分配区域）。
++    pub(crate) vm_areas: Vec<VmArea>,
++    /// 虚拟内存统计信息。
++    pub(crate) vm_stats: VmStats,
+ }
+ 
+ impl Process {
+@@ -150,9 +196,55 @@ impl Process {
+             address_space,
+             heap_bottom,
+             program_brk: heap_bottom,
++            vm_areas: Vec::new(),
++            vm_stats: VmStats::default(),
+         })
+     }
+ 
++    /// 处理一次用户缺页。
++    ///
++    /// 只有“落在懒分配区域内、页尚未映射、访问类型符合区域权限”的缺页才会
++    /// 被受理。分配一个清零页并建立映射后返回 `true`，调用者应重新执行原指令。
++    pub(crate) fn handle_page_fault(&mut self, addr: usize, fault: PageFault) -> bool {
++        let vpn = VAddr::<Sv39>::new(addr).floor();
++        let Some(area) = self
++            .vm_areas
++            .iter()
++            .find(|area| area.start <= vpn && vpn < area.end)
++            .copied()
++        else {
++            return false;
++        };
++        if !area.lazy {
++            return false;
++        }
++
++        // 先检查访问类型是否被该区域允许，再区分“未映射”和“权限错误”。
++        let required = match fault {
++            PageFault::Load => build_flags("R"),
++            PageFault::Store => build_flags("W"),
++            PageFault::Instruction => build_flags("X"),
++        };
++        if !area.flags.contains(required) {
++            return false;
++        }
++        // 页已经存在时，此异常属于保护异常而不是缺页，不能重复分配。
++        if self
++            .address_space
++            .areas
++            .iter()
++            .any(|mapped| mapped.start <= vpn && vpn < mapped.end)
++        {
++            return false;
++        }
++
++        self.address_space.map(vpn..vpn + 1, &[], 0, area.flags);
++        self.vm_stats.resident_pages = self.vm_stats.resident_pages.saturating_add(1);
++        self.vm_stats.page_faults = self.vm_stats.page_faults.saturating_add(1);
++        self.vm_stats.allocated_pages = self.vm_stats.allocated_pages.saturating_add(1);
++        true
++    }
++
+     /// 修改程序 break 位置（实现 sbrk 系统调用）。
+     ///
+     /// - `size > 0`：扩展堆，必要时映射新的物理页面
+diff --git a/tg-rcore-tutorial-ch4/src/usercopy.rs b/tg-rcore-tutorial-ch4/src/usercopy.rs
+new file mode 100644
+index 0000000..b4e26bf
+--- /dev/null
++++ b/tg-rcore-tutorial-ch4/src/usercopy.rs
+@@ -0,0 +1,54 @@
++//! 用户态内存访问辅助函数。
++//!
++//! Lab02 只需要把统计信息写回用户缓冲区，但同样要先检查权限，再按页复制，
++//! 避免用户传入内核地址或不完整页范围时破坏内核。
++
++use crate::{build_flags, Sv39};
++use core::cmp::min;
++use tg_kernel_vm::{
++    page_table::{VAddr, VmFlags},
++    AddressSpace, PageManager,
++};
++
++/// 用户态可写页的页表属性。
++const USER_WRITE: VmFlags<Sv39> = build_flags("UWV");
++/// Sv39 页大小（字节）。
++const PAGE_SIZE: usize = 1 << 12;
++
++/// 检查并写入用户缓冲区。
++pub(crate) fn copy_to_user<M: PageManager<Sv39>>(
++    space: &AddressSpace<Sv39, M>,
++    dst: usize,
++    src: &[u8],
++) -> bool {
++    let Some(end) = dst.checked_add(src.len()) else {
++        return false;
++    };
++    let mut cursor = dst;
++    while cursor < end {
++        let offset = cursor & (PAGE_SIZE - 1);
++        let step = min(end - cursor, PAGE_SIZE - offset);
++        if space
++            .translate::<u8>(VAddr::new(cursor), USER_WRITE)
++            .is_none()
++        {
++            return false;
++        }
++        cursor += step;
++    }
++    let mut cursor = dst;
++    let mut done = 0usize;
++    while done < src.len() {
++        let offset = cursor & (PAGE_SIZE - 1);
++        let step = min(src.len() - done, PAGE_SIZE - offset);
++        let Some(ptr) = space.translate::<u8>(VAddr::new(cursor), USER_WRITE) else {
++            return false;
++        };
++        unsafe {
++            core::ptr::copy_nonoverlapping(src.as_ptr().add(done), ptr.as_ptr() as *mut u8, step);
++        }
++        cursor += step;
++        done += step;
++    }
++    true
++}
