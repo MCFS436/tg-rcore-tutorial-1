@@ -18,6 +18,7 @@ exclude = [
 
 [features]
 exercise = []
+stride-trace = ["exercise"]
 
 [profile.dev]
 panic = "abort"

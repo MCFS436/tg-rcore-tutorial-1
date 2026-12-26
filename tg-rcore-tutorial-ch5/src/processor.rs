@@ -141,6 +141,15 @@ impl Schedule<ProcId> for ProcManager {
         if let Some(task) = self.tasks.get_mut(&pid) {
             // 获得调度后，stride 累加自己的 pass。
             task.stride = task.stride.saturating_add(task.pass);
+            #[cfg(feature = "stride-trace")]
+            if task.priority != Process::DEFAULT_PRIORITY {
+                tg_console::println!(
+                    "[SCHED] pid={} priority={} stride={}",
+                    pid.get_usize(),
+                    task.priority,
+                    task.stride
+                );
+            }
         }
 
         // 防止 stride 无限增长导致溢出：必要时整体减去最小 stride。
