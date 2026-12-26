@@ -360,19 +360,12 @@ pub mod native {
     pub unsafe fn syscall0(id: SyscallId) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 in("a7") id.0,
                 out("a0") ret,
             );
         }
-=======
-        asm!("ecall",
-            in("a7") id.0,
-            out("a0") ret,
-        );
->>>>>>> origin/main
         ret
     }
 
@@ -385,19 +378,12 @@ pub mod native {
     pub unsafe fn syscall1(id: SyscallId, a0: usize) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 inlateout("a0") a0 => ret,
                 in("a7") id.0,
             );
         }
-=======
-        asm!("ecall",
-            inlateout("a0") a0 => ret,
-            in("a7") id.0,
-        );
->>>>>>> origin/main
         ret
     }
 
@@ -410,7 +396,6 @@ pub mod native {
     pub unsafe fn syscall2(id: SyscallId, a0: usize, a1: usize) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 in("a7") id.0,
@@ -418,13 +403,6 @@ pub mod native {
                 in("a1") a1,
             );
         }
-=======
-        asm!("ecall",
-            in("a7") id.0,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-        );
->>>>>>> origin/main
         ret
     }
 
@@ -437,7 +415,6 @@ pub mod native {
     pub unsafe fn syscall3(id: SyscallId, a0: usize, a1: usize, a2: usize) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 in("a7") id.0,
@@ -446,14 +423,6 @@ pub mod native {
                 in("a2") a2,
             );
         }
-=======
-        asm!("ecall",
-            in("a7") id.0,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-        );
->>>>>>> origin/main
         ret
     }
 
@@ -466,7 +435,6 @@ pub mod native {
     pub unsafe fn syscall4(id: SyscallId, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 in("a7") id.0,
@@ -476,15 +444,6 @@ pub mod native {
                 in("a3") a3,
             );
         }
-=======
-        asm!("ecall",
-            in("a7") id.0,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-        );
->>>>>>> origin/main
         ret
     }
 
@@ -504,7 +463,6 @@ pub mod native {
     ) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 in("a7") id.0,
@@ -515,16 +473,6 @@ pub mod native {
                 in("a4") a4,
             );
         }
-=======
-        asm!("ecall",
-            in("a7") id.0,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-        );
->>>>>>> origin/main
         ret
     }
 
@@ -545,7 +493,6 @@ pub mod native {
     ) -> isize {
         let ret: isize;
         // SAFETY: ecall 指令触发系统调用，由内核处理
-<<<<<<< HEAD
         unsafe {
             asm!("ecall",
                 in("a7") id.0,
@@ -557,17 +504,6 @@ pub mod native {
                 in("a5") a5,
             );
         }
-=======
-        asm!("ecall",
-            in("a7") id.0,
-            inlateout("a0") a0 => ret,
-            in("a1") a1,
-            in("a2") a2,
-            in("a3") a3,
-            in("a4") a4,
-            in("a5") a5,
-        );
->>>>>>> origin/main
         ret
     }
 }
