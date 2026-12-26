@@ -1,26 +1,30 @@
 # Lab03 进程调度
 
-将此目录解压到 `~/Lab03`，在队伍原仓库的根目录执行一次：
+`ch5_stride` 启动六个子进程，优先级从 5 到 10。优先级为 10 的进程会比优先级为 5 的进程多跑一倍吗？
+
+## 运行
+
+在仓库根目录运行。首次执行 `apply.sh` 会从 Ch5 复制实验所需的文件，在 `EduOS/lab03/kernel/` 内应用补丁。已生成该目录时跳过第一条。
 
 ```bash
-bash ~/Lab03/apply.sh
+bash EduOS/lab03/apply.sh
+bash EduOS/lab03/run.sh fifo > fifo.log
+bash EduOS/lab03/run.sh stride > stride.log
+xdg-open EduOS/lab03/kernel/stride.html
 ```
 
-脚本根据 Ch5 下是否有 `stride.html` 选择补丁，再用 `git apply --check` 检查。检查失败时保留原文件。无需手动叠加两个补丁，也不用再打之前的 Lab03 补丁。
+页面刚打开时显示示例。点「导入日志」，选择 `fifo.log`。用「单步」看每次选中了哪个 PID，再导入 `stride.log` 做同样的观察。
 
-- `base.patch` 对应原仓库 650777d，含小猫回放。
-- `merged.patch` 对应合入 PR #1 后的 e6a298f，复用已有回放。
+## 对照
 
-不改公共脚本，不执行提交或推送。已整合旧版 Lab03 的分支无需重复安装。若另有改动造成冲突，请保留报错，尤其留意 Ch5 调度器和实验文档。
+1. 等六个进程都开始运行，比较优先级 5 和 10 的调度次数。换一种策略后，次数之比有什么变化？
+2. 在 Stride 回放中，记下同一进程连续两次被选中后的 stride 值。两次的差与优先级有什么关系？
+3. 回放结束后，用一个进程的调度次数除以六个进程的总次数，核对页面上的占比。能据此算出它用了多少 CPU 时间吗？
 
-从工程根目录分别运行 FIFO 和 Stride，保存串口日志。最后一条命令用浏览器打开回放页。
+## 练习
 
-```bash
-bash labs/lab03-scheduler/run.sh fifo > fifo.log
-bash labs/lab03-scheduler/run.sh stride > stride.log
-xdg-open tg-rcore-tutorial-ch5/stride.html
-```
+Ch5 在普通系统调用返回后把当前进程放回队尾。假设初始队列从前到后为 A、B，优先级分别为 5、10，初始 stride 都是 0。两个进程始终就绪。
 
-点击「导入日志」分别选择两份日志。见 `labs/lab03-scheduler/README.md` 和 `solutions/lab03/README.md`。
+写出 FIFO 和 Stride 前三次选中的进程。再看 [fetch 的实现](kernel/src/processor.rs)，如果把 FIFO 的 `pop_front()` 换成 `pop_back()`，谁会一直等下去？
 
-本包仅包含 Lab03。原有 Ch5 需要能编译运行。队内先前的 Ubuntu 实测环境另有 ecall 兼容修复，本补丁不修改系统调用库。
+[参考答案](solution.md)
