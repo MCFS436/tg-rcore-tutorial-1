@@ -1,0 +1,157 @@
+diff --git a/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/file.rs b/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/file.rs
+index 00d35a7..8e7f507 100644
+--- a/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/file.rs
++++ b/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/file.rs
+@@ -107,7 +107,10 @@ impl OpenFlags {
+ }
+ 
+ /// Cached file metadata in memory
+-#[derive(Clone)]
++///
++/// `Clone` 与 `Drop` 被手动实现，以便把“打开引用”同步到 inode 运行时计。
++/// 这与 Clone 派生只复制 Arc 的默认行为不同：每多一个文件句柄，inode 就多
++/// 一份打开引用；最后一个句柄关闭后，才允许回收已经 unlink 的 inode。
+ pub struct FileHandle {
+     /// FileSystem Inode
+     pub inode: Option<Arc<Inode>>,
+@@ -122,6 +125,7 @@ pub struct FileHandle {
+ impl FileHandle {
+     /// 创建一个新的文件句柄。
+     pub fn new(read: bool, write: bool, inode: Arc<Inode>) -> Self {
++        inode.acquire_open();
+         Self {
+             inode: Some(inode),
+             read,
+@@ -187,6 +191,28 @@ impl FileHandle {
+     }
+ }
+ 
++impl Clone for FileHandle {
++    fn clone(&self) -> Self {
++        if let Some(inode) = &self.inode {
++            inode.acquire_open();
++        }
++        Self {
++            inode: self.inode.clone(),
++            read: self.read,
++            write: self.write,
++            offset: Cell::new(self.offset.get()),
++        }
++    }
++}
++
++impl Drop for FileHandle {
++    fn drop(&mut self) {
++        if let Some(inode) = &self.inode {
++            inode.release_open();
++        }
++    }
++}
++
+ /// 文件系统管理器 trait。
+ pub trait FSManager {
+     /// 打开文件。
+diff --git a/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/vfs.rs b/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/vfs.rs
+index 6a5e1bf..bb69414 100644
+--- a/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/vfs.rs
++++ b/tg-rcore-tutorial-ch6/tg-rcore-tutorial-easy-fs/src/vfs.rs
+@@ -2,10 +2,28 @@ use super::{
+     block_cache_sync_all, get_block_cache, BlockDevice, DirEntry, DiskInode, DiskInodeType,
+     EasyFileSystem, DIRENT_SZ,
+ };
++use alloc::collections::BTreeMap;
+ use alloc::string::String;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ use spin::{Mutex, MutexGuard};
++/// 运行时打开引用表。
++///
++/// 键是 inode 编号，值是该 inode 当前被多少文件句柄持有。该表不写入磁盘，
++/// 因此不属于磁盘 inode 的持久化结构；它只回答“现在还能不能安全回收”这一
++/// 运行时问题。
++static OPEN_FILES: Mutex<BTreeMap<u32, u16>> = Mutex::new(BTreeMap::new());
++
++/// 查询 inode 当前是否仍有打开引用。
++pub(crate) fn inode_is_open(inode_id: u32) -> bool {
++    OPEN_FILES
++        .lock()
++        .get(&inode_id)
++        .copied()
++        .unwrap_or(0)
++        > 0
++}
++
+ /// Virtual filesystem layer over easy-fs
+ pub struct Inode {
+     /// 该 inode 在文件系统中的编号（用于硬链接与 `fstat` 的 ino 字段）
+@@ -39,6 +57,58 @@ impl Inode {
+         self.inode_id
+     }
+ 
++    /// 增加一份打开引用。
++    pub(crate) fn acquire_open(&self) {
++        let mut open = OPEN_FILES.lock();
++        let count = open.entry(self.inode_id).or_insert(0);
++        *count = count.saturating_add(1);
++    }
++
++    /// 减少一份打开引用；最后一个引用关闭时尝试回收无目录项引用的 inode。
++    pub(crate) fn release_open(&self) {
++        let last = {
++            let mut open = OPEN_FILES.lock();
++            match open.get_mut(&self.inode_id) {
++                Some(count) => {
++                    *count = count.saturating_sub(1);
++                    if *count == 0 {
++                        open.remove(&self.inode_id);
++                        true
++                    } else {
++                        false
++                    }
++                }
++                None => false,
++            }
++        };
++        if last {
++            self.reclaim_if_unlinked();
++        }
++    }
++
++    /// 如果 inode 已经没有目录项（nlink == 0），回收其数据块和 inode 本身。
++    ///
++    /// 必须在 `release_open` 已经看到“最后一个打开引用关闭”之后调用。
++    /// 这里再次读取 nlink，避免 unlink 与 close 的相对顺序导致误回收。
++    fn reclaim_if_unlinked(&self) {
++        if self.nlink() != 0 {
++            return;
++        }
++        let mut fs = self.fs.lock();
++        let nlink = self.read_disk_inode(|disk_inode| disk_inode.nlink);
++        if nlink != 0 {
++            return;
++        }
++        let data_blocks = self.modify_disk_inode(|disk_inode| {
++            disk_inode.clear_size(&self.block_device)
++        });
++        for data_block in data_blocks {
++            fs.dealloc_data(data_block);
++        }
++        fs.dealloc_inode(self.inode_id);
++        block_cache_sync_all();
++    }
++
+     /// 返回该 inode 当前的硬链接数量。
+     pub fn nlink(&self) -> u32 {
+         self.read_disk_inode(|disk_inode| disk_inode.nlink)
+@@ -253,8 +323,9 @@ impl Inode {
+                 disk_inode.nlink
+             });
+ 
+-        // 4) 没有任何目录项再引用它：回收数据块和 inode
+-        if nlink == 0 {
++        // 4) 没有任何目录项再引用它，且没有打开句柄：回收数据块和 inode。
++        //    若仍有打开句柄，则把回收推迟到最后一个句柄关闭时。
++        if nlink == 0 && !inode_is_open(inode_id) {
+             let data_blocks = get_block_cache(block_id as usize, Arc::clone(&self.block_device))
+                 .lock()
+                 .modify(block_offset, |disk_inode: &mut DiskInode| {

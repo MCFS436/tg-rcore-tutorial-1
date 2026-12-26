@@ -1,0 +1,143 @@
+diff --git a/tg-rcore-tutorial-ch5/Cargo.toml b/tg-rcore-tutorial-ch5/Cargo.toml
+index dac91b2..ca5cdc4 100644
+--- a/tg-rcore-tutorial-ch5/Cargo.toml
++++ b/tg-rcore-tutorial-ch5/Cargo.toml
+@@ -19,6 +19,7 @@ exclude = [
+ [features]
+ exercise = []
+ stride-trace = ["exercise"]
++fifo-trace = ["exercise"]
+ 
+ [profile.dev]
+ panic = "abort"
+diff --git a/tg-rcore-tutorial-ch5/src/processor.rs b/tg-rcore-tutorial-ch5/src/processor.rs
+index a876660..8953138 100644
+--- a/tg-rcore-tutorial-ch5/src/processor.rs
++++ b/tg-rcore-tutorial-ch5/src/processor.rs
+@@ -10,9 +10,9 @@
+ //!
+ //! ## 调度算法
+ //!
+-//! 使用 **stride 调度算法**：
++//! 默认使用 **stride 调度算法**：
+ //! - 每个进程维护 `stride`（已经运行的“长度”）和 `pass`（每次调度后的增量）
+-//! - `pass = BIG_STRIDE / priority`，优先级越高，pass 越小，获得的 CPU 时间越多
++//! - `pass = BIG_STRIDE / priority`，优先级越高，pass 越小，持续就绪时被选中的次数越多
+ //! - `fetch`：在就绪进程中选出 stride 最小者，并将其 stride 加上自己的 pass
+ //!
+ //! 测例规模很小，这里直接线性扫描就绪队列找最小值，简单且不易出错。
+@@ -108,20 +108,26 @@ impl Manage<Process, ProcId> for ProcManager {
+     }
+ }
+ 
+-/// 实现 Schedule trait：stride 调度
+ impl Schedule<ProcId> for ProcManager {
+-    /// 将进程加入就绪队列尾部
+-    ///
+-    /// stride 调度本身与入队顺序无关，这里仅把进程加入“可运行集合”。
+     fn add(&mut self, id: ProcId) {
+         self.ready_queue.push_back(id);
+     }
+ 
+-    /// 从就绪队列中取出 stride 最小的进程，并累加其 stride
+-    ///
+-    /// 若存在多个 stride 相同的最小值，取就绪队列中靠前的一个，
+-    /// 这样既保证公平，也避免某些进程被长期饿死。
++    /// FIFO 取队首，Stride 取最小值，平局时取队列中靠前的进程。
+     fn fetch(&mut self) -> Option<ProcId> {
++        if cfg!(feature = "fifo-trace") {
++            let pid = self.ready_queue.pop_front()?;
++            let task = self.tasks.get(&pid)?;
++            if task.priority != Process::DEFAULT_PRIORITY {
++                tg_console::println!(
++                    "[SCHED] pid={} priority={} FIFO",
++                    pid.get_usize(),
++                    task.priority
++                );
++            }
++            return Some(pid);
++        }
++
+         // 线性扫描所有就绪进程，找到 stride 最小者的下标。
+         let mut best: Option<(usize, usize, ProcId)> = None; // (stride, index, pid)
+         for (index, &pid) in self.ready_queue.iter().enumerate() {
+diff --git a/tg-rcore-tutorial-ch5/stride.html b/tg-rcore-tutorial-ch5/stride.html
+index ddef530..8d6a0ab 100644
+--- a/tg-rcore-tutorial-ch5/stride.html
++++ b/tg-rcore-tutorial-ch5/stride.html
+@@ -2,7 +2,7 @@
+ <html lang="zh-CN">
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+-<title>Stride 调度回放</title>
++<title>Ch5 调度回放</title>
+ <style>
+   body { max-width: 760px; margin: 7vh auto; padding: 0 18px; color: #243731; font: 14px/1.6 system-ui, sans-serif }
+   header, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+@@ -17,7 +17,8 @@
+   th { height: 34px; font-weight: 500; width: 4em }
+   th:first-child, td:first-child { text-align: left }
+   th:nth-child(2) { width: auto }
+-  th:nth-child(4) { width: 11em }
++  th:nth-child(4) { width: 8em }
++  th:last-child { width: 5em }
+   .active { background: #f0f7f3 }
+   .lane { margin-right: 42px; position: relative }
+   .lane::before { content: ""; position: absolute; top: 15px; width: calc(100% + 42px); border-bottom: 1px dashed #b7c7bf; left: 0 }
+@@ -33,14 +34,14 @@
+ </style>
+ 
+ <header>
+-  <h1>Stride 调度回放</h1>
++  <h1>Ch5 调度回放</h1>
+   <button id="sample">示例</button>
+   <button id="open">导入日志</button>
+   <input id="file" type="file" hidden>
+ </header>
+-<p>每只猫代表一个进程。被调度一次，前进一步。</p>
++<p>每只猫代表一个进程。被调度一次，前进一步。占比按当前已回放的调度次数计算。</p>
+ <table>
+-  <thead><tr><th>PID</th><th aria-label="赛道"></th><th>优先级</th><th>stride</th><th>次数</th></tr></thead>
++  <thead><tr><th>PID</th><th aria-label="赛道"></th><th>优先级</th><th>stride</th><th>次数</th><th>调度占比</th></tr></thead>
+   <tbody id="race"></tbody>
+ </table>
+ <template id="track">
+@@ -53,7 +54,7 @@
+         <path d="M25 12h3v3h-3zM35 12h3v3h-3zM30 16h3l-1.5 2z" fill="white"/>
+       </svg>
+     </div></td>
+-    <td></td><td></td><td></td>
++    <td></td><td></td><td></td><td>–</td>
+   </tr>
+ </template>
+ <footer>
+@@ -130,10 +131,13 @@ function advance(n) {
+         const [pid, priority, stride] = events[index++];
+         active = rows.get(pid);
+         active.row.cells[2].textContent = priority;
+-        active.row.cells[3].textContent = stride;
++        active.row.cells[3].textContent = stride ?? '–';
+         active.row.cells[4].textContent = ++active.count;
+         active.cat.style.left = 100 * active.count / limit + '%';
+     }
++    for (const { row, count } of rows.values()) {
++        row.cells[5].textContent = (100 * count / index).toFixed(2) + '%';
++    }
+     active.row.classList.add('active');
+     $('status').textContent = index + ' / ' + events.length;
+     if (index === events.length) {
+@@ -166,11 +170,12 @@ $('file').onchange = async e => {
+         const start = text.lastIndexOf('Usertests: Running ch5_stride');
+         const trace = start < 0 ? text : text.slice(start);
+         const data = [];
+-        const pattern = /\[SCHED\] pid=(\d+) priority=(\d+) stride=(\d+)\b/g;
++        const pattern = /\[SCHED\] pid=(\d+) priority=(\d+) (?:stride=(\d+)|FIFO)\b/g;
+         for (const [, pid, priority, stride] of trace.matchAll(pattern)) {
+             if (start < 0 || (priority >= 5 && priority <= 10)) data.push([pid, priority, stride]);
+         }
+-        load(data, file.name + (start < 0 ? '' : ' · ch5_stride，优先级 5–10'));
++        const policy = data[0]?.[2] === undefined ? 'FIFO' : 'Stride';
++        load(data, file.name + ' · ' + policy);
+     } catch {
+         $('error').textContent = '无法读取日志文件';
+     }

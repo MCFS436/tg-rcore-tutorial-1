@@ -1,0 +1,284 @@
+diff --git a/tg-rcore-tutorial-ch5/Cargo.toml b/tg-rcore-tutorial-ch5/Cargo.toml
+index 8ebd2fd..ca5cdc4 100644
+--- a/tg-rcore-tutorial-ch5/Cargo.toml
++++ b/tg-rcore-tutorial-ch5/Cargo.toml
+@@ -18,6 +18,8 @@ exclude = [
+ 
+ [features]
+ exercise = []
++stride-trace = ["exercise"]
++fifo-trace = ["exercise"]
+ 
+ [profile.dev]
+ panic = "abort"
+diff --git a/tg-rcore-tutorial-ch5/src/processor.rs b/tg-rcore-tutorial-ch5/src/processor.rs
+index 580d2c0..8953138 100644
+--- a/tg-rcore-tutorial-ch5/src/processor.rs
++++ b/tg-rcore-tutorial-ch5/src/processor.rs
+@@ -10,9 +10,9 @@
+ //!
+ //! ## 调度算法
+ //!
+-//! 使用 **stride 调度算法**：
++//! 默认使用 **stride 调度算法**：
+ //! - 每个进程维护 `stride`（已经运行的“长度”）和 `pass`（每次调度后的增量）
+-//! - `pass = BIG_STRIDE / priority`，优先级越高，pass 越小，获得的 CPU 时间越多
++//! - `pass = BIG_STRIDE / priority`，优先级越高，pass 越小，持续就绪时被选中的次数越多
+ //! - `fetch`：在就绪进程中选出 stride 最小者，并将其 stride 加上自己的 pass
+ //!
+ //! 测例规模很小，这里直接线性扫描就绪队列找最小值，简单且不易出错。
+@@ -108,20 +108,26 @@ impl Manage<Process, ProcId> for ProcManager {
+     }
+ }
+ 
+-/// 实现 Schedule trait：stride 调度
+ impl Schedule<ProcId> for ProcManager {
+-    /// 将进程加入就绪队列尾部
+-    ///
+-    /// stride 调度本身与入队顺序无关，这里仅把进程加入“可运行集合”。
+     fn add(&mut self, id: ProcId) {
+         self.ready_queue.push_back(id);
+     }
+ 
+-    /// 从就绪队列中取出 stride 最小的进程，并累加其 stride
+-    ///
+-    /// 若存在多个 stride 相同的最小值，取就绪队列中靠前的一个，
+-    /// 这样既保证公平，也避免某些进程被长期饿死。
++    /// FIFO 取队首，Stride 取最小值，平局时取队列中靠前的进程。
+     fn fetch(&mut self) -> Option<ProcId> {
++        if cfg!(feature = "fifo-trace") {
++            let pid = self.ready_queue.pop_front()?;
++            let task = self.tasks.get(&pid)?;
++            if task.priority != Process::DEFAULT_PRIORITY {
++                tg_console::println!(
++                    "[SCHED] pid={} priority={} FIFO",
++                    pid.get_usize(),
++                    task.priority
++                );
++            }
++            return Some(pid);
++        }
++
+         // 线性扫描所有就绪进程，找到 stride 最小者的下标。
+         let mut best: Option<(usize, usize, ProcId)> = None; // (stride, index, pid)
+         for (index, &pid) in self.ready_queue.iter().enumerate() {
+@@ -141,6 +147,15 @@ impl Schedule<ProcId> for ProcManager {
+         if let Some(task) = self.tasks.get_mut(&pid) {
+             // 获得调度后，stride 累加自己的 pass。
+             task.stride = task.stride.saturating_add(task.pass);
++            #[cfg(feature = "stride-trace")]
++            if task.priority != Process::DEFAULT_PRIORITY {
++                tg_console::println!(
++                    "[SCHED] pid={} priority={} stride={}",
++                    pid.get_usize(),
++                    task.priority,
++                    task.stride
++                );
++            }
+         }
+ 
+         // 防止 stride 无限增长导致溢出：必要时整体减去最小 stride。
+diff --git a/tg-rcore-tutorial-ch5/stride.html b/tg-rcore-tutorial-ch5/stride.html
+new file mode 100644
+index 0000000..8d6a0ab
+--- /dev/null
++++ b/tg-rcore-tutorial-ch5/stride.html
+@@ -0,0 +1,198 @@
++<!doctype html>
++<html lang="zh-CN">
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Ch5 调度回放</title>
++<style>
++  body { max-width: 760px; margin: 7vh auto; padding: 0 18px; color: #243731; font: 14px/1.6 system-ui, sans-serif }
++  header, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
++  h1 { margin: 0 auto 0 0; font-size: 22px }
++  p, small, output, th { color: #586e66 }
++  button, select { font: inherit; color: inherit; background: white; padding: 5px 13px; border: 1px solid #ccd8d3; border-radius: 6px; cursor: pointer }
++  button:hover { background: #f0f6f3 }
++  button:disabled { opacity: .45; cursor: default }
++  #play { background: #226a56; color: white }
++  table { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 20px 0; font-variant-numeric: tabular-nums }
++  th, td { text-align: right; padding: 0 8px; height: 66px; border-bottom: 1px solid #dee7e2; overflow-wrap: anywhere }
++  th { height: 34px; font-weight: 500; width: 4em }
++  th:first-child, td:first-child { text-align: left }
++  th:nth-child(2) { width: auto }
++  th:nth-child(4) { width: 8em }
++  th:last-child { width: 5em }
++  .active { background: #f0f7f3 }
++  .lane { margin-right: 42px; position: relative }
++  .lane::before { content: ""; position: absolute; top: 15px; width: calc(100% + 42px); border-bottom: 1px dashed #b7c7bf; left: 0 }
++  svg { position: absolute; top: -15px; left: 0; width: 42px; transition: left var(--duration, 480ms) linear }
++  output { margin-left: auto; font-variant-numeric: tabular-nums }
++  small { display: block; margin-top: 10px; overflow-wrap: anywhere }
++  @media (max-width: 600px) {
++    th, td { padding: 0 4px; font-size: 12px }
++    th:first-child { width: 3em }
++    tr > :nth-child(4) { display: none }
++  }
++  @media (prefers-reduced-motion: reduce) { svg { transition: none } }
++</style>
++
++<header>
++  <h1>Ch5 调度回放</h1>
++  <button id="sample">示例</button>
++  <button id="open">导入日志</button>
++  <input id="file" type="file" hidden>
++</header>
++<p>每只猫代表一个进程。被调度一次，前进一步。占比按当前已回放的调度次数计算。</p>
++<table>
++  <thead><tr><th>PID</th><th aria-label="赛道"></th><th>优先级</th><th>stride</th><th>次数</th><th>调度占比</th></tr></thead>
++  <tbody id="race"></tbody>
++</table>
++<template id="track">
++  <tr>
++    <td></td>
++    <td><div class="lane">
++      <svg viewBox="0 0 42 30" aria-hidden="true">
++        <path d="M12 18Q3 21 3 10" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
++        <path d="M8 29V18Q8 11 15 11H22V2L29 7H33L40 2V15Q40 21 32 21V29H26V24H15V29Z" fill="currentColor"/>
++        <path d="M25 12h3v3h-3zM35 12h3v3h-3zM30 16h3l-1.5 2z" fill="white"/>
++      </svg>
++    </div></td>
++    <td></td><td></td><td></td><td>–</td>
++  </tr>
++</template>
++<footer>
++  <button id="play">播放</button>
++  <button id="step">单步</button>
++  <button id="reset">重置</button>
++  <select id="speed" aria-label="播放速度">
++    <option value="0.5">0.5×</option>
++    <option value="1" selected>1×</option>
++    <option value="2">2×</option>
++    <option value="4">4×</option>
++  </select>
++  <output id="status"></output>
++</footer>
++<small id="source"></small>
++<span id="error" role="alert"></span>
++
++<script>
++const $ = id => document.getElementById(id);
++const colors = ['#398574', '#d5843b', '#565e80', '#b05e71', '#8264a1', '#327a9a'];
++const rows = new Map();
++let events, index, limit, timer, active;
++
++function pause() {
++    clearInterval(timer);
++    timer = null;
++    $('play').textContent = '播放';
++}
++
++function load(data, label) {
++    pause();
++    if (!data.length) {
++        $('error').textContent = '没有找到可回放的 [SCHED] 记录';
++        return;
++    }
++    const totals = new Map();
++    for (const [pid] of data) totals.set(pid, (totals.get(pid) || 0) + 1);
++    if (totals.size > 64) {
++        $('error').textContent = '进程过多，请选取一段较短的日志';
++        return;
++    }
++    events = data;
++    limit = Math.max(...totals.values());
++    $('error').textContent = '';
++    $('source').textContent = label;
++    reset();
++}
++
++function reset() {
++    pause();
++    index = 0;
++    rows.clear();
++    $('race').replaceChildren();
++    for (const [pid, priority] of events) {
++        if (rows.has(pid)) continue;
++        const row = $('track').content.firstElementChild.cloneNode(true);
++        row.cells[0].textContent = pid;
++        row.cells[2].textContent = priority;
++        row.cells[3].textContent = '–';
++        row.cells[4].textContent = 0;
++        const cat = row.querySelector('svg');
++        cat.style.color = colors[rows.size % colors.length];
++        $('race').append(row);
++        rows.set(pid, { row, cat, count: 0 });
++    }
++    $('status').textContent = '0 / ' + events.length;
++    $('step').disabled = false;
++}
++
++function advance(n) {
++    const end = Math.min(index + n, events.length);
++    active?.row.classList.remove('active');
++    while (index < end) {
++        const [pid, priority, stride] = events[index++];
++        active = rows.get(pid);
++        active.row.cells[2].textContent = priority;
++        active.row.cells[3].textContent = stride ?? '–';
++        active.row.cells[4].textContent = ++active.count;
++        active.cat.style.left = 100 * active.count / limit + '%';
++    }
++    for (const { row, count } of rows.values()) {
++        row.cells[5].textContent = (100 * count / index).toFixed(2) + '%';
++    }
++    active.row.classList.add('active');
++    $('status').textContent = index + ' / ' + events.length;
++    if (index === events.length) {
++        pause();
++        $('play').textContent = '重播';
++        $('step').disabled = true;
++    }
++}
++
++function play() {
++    clearInterval(timer);
++    const delay = 800 / $('speed').value;
++    $('race').style.setProperty('--duration', delay * 0.6 + 'ms');
++    if (index === events.length) reset();
++    $('play').textContent = '暂停';
++    timer = setInterval(() => advance(Math.ceil(events.length / 150)), delay);
++}
++
++$('play').onclick = () => timer ? pause() : play();
++$('speed').onchange = () => { if (timer) play(); };
++$('step').onclick = () => { pause(); advance(1); };
++$('reset').onclick = reset;
++$('open').onclick = () => { pause(); $('file').click(); };
++$('file').onchange = async e => {
++    const file = e.target.files[0];
++    if (!file) return;
++    e.target.value = '';
++    try {
++        const text = await file.text();
++        const start = text.lastIndexOf('Usertests: Running ch5_stride');
++        const trace = start < 0 ? text : text.slice(start);
++        const data = [];
++        const pattern = /\[SCHED\] pid=(\d+) priority=(\d+) (?:stride=(\d+)|FIFO)\b/g;
++        for (const [, pid, priority, stride] of trace.matchAll(pattern)) {
++            if (start < 0 || (priority >= 5 && priority <= 10)) data.push([pid, priority, stride]);
++        }
++        const policy = data[0]?.[2] === undefined ? 'FIFO' : 'Stride';
++        load(data, file.name + ' · ' + policy);
++    } catch {
++        $('error').textContent = '无法读取日志文件';
++    }
++};
++
++$('sample').onclick = () => {
++    const queue = [2, 4, 6].map((priority, i) => ({ pid: i + 1, priority, stride: 0 }));
++    const data = [];
++    for (let i = 0; i < 36; i++) {
++        const task = queue.reduce((a, b) => a.stride <= b.stride ? a : b);
++        queue.splice(queue.indexOf(task), 1);
++        task.stride += 12 / task.priority;
++        data.push([task.pid, task.priority, task.stride]);
++        queue.push(task);
++    }
++    load(data, '示例 · BIG_STRIDE = 12，优先级为 2、4、6');
++};
++$('sample').click();
++</script>
++</html>

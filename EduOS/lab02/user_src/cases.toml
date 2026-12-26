@@ -1,0 +1,18 @@
+[ch4]
+cases = [
+    "lab02_demand",
+]
+
+[ch4_exercise]
+cases = [
+    "ch3_sleep",
+    "ch3_sleep1",
+    "ch3_trace",
+    "ch4_mmap",
+    "ch4_mmap1",
+    "ch4_mmap2",
+    "ch4_mmap3",
+    "ch4_unmap",
+    "ch4_unmap2",
+    "ch4_trace",
+]
