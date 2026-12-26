@@ -61,19 +61,6 @@ fn set_priority(&self, _caller: Caller, prio: isize) -> isize
 - 参数：prio 进程优先级，要求 prio >= 2
 - 返回值：如果输入合法则返回 prio，否则返回 -1
 
-### 调度回放（可选）
-
-在本章目录下运行：
-
-```bash
-CHAPTER=5 TG_USER_DIR="$PWD/../tg-rcore-tutorial-user" cargo run --features stride-trace > stride.log
-```
-
-`CHAPTER=5` 自动运行第五章测例，`TG_USER_DIR` 指向仓库中的用户程序。
-`cargo run --features stride-trace` 启用练习并记录非默认优先级进程的调度，`>` 将输出写入文件（覆盖同名文件）。
-用浏览器打开 [stride.html](stride.html)，导入 `stride.log`，观察 `ch5_stride` 中优先级为 5～10 的六个进程。
-每前进一步表示被选中一次，不代表固定的 CPU 时间。串口输出会影响计时，验收时仍用原测试命令。
-
 ### HINT
 
 - 你可以在 `Process` 中添加新字段（如 `stride`、`priority`）来支持优先级调度
